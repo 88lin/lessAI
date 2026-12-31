@@ -52,6 +52,10 @@ git tag v0.4.0
 git push origin v0.4.0
 ```
 
+## macOS runner strategy
+
+GitHub 托管的 macOS ARM64（Apple Silicon）标准机池容量紧张时，`macos-latest` / `macos-15` 原生 ARM64 任务可能长时间排队失败。本仓库打包流水线改用标准免费 Intel 构建标签 `macos-15-intel` 领取机器，并在机上交叉编译 `aarch64-apple-darwin` 目标：产物为原生 ARM64 Mach-O（经 `lipo` 校验），`ci-meta.json` 与更新器 `latest.json` 均写入 `darwin-aarch64`，同时跳过非本机架构的进程直接启动测试。workflow_dispatch 不填写 `release_tag` 时只做打包冒烟验证，不发布 Release。
+
 ## Suggested sync flow
 
 ```powershell

@@ -228,7 +228,7 @@ jobs:
     timeout-minutes: 45
     needs: preflight
     if: ${{ needs.preflight.outputs.release_enabled == 'true' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     env:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -237,7 +237,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+            build_target: ""
+          - os: windows-latest
+            runner: windows-latest
+            build_target: ""
+          - os: macos-15
+            runner: macos-15-intel
+            build_target: aarch64-apple-darwin
 
     steps:
       - uses: actions/checkout@v6
@@ -285,6 +294,11 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install macOS cross target
+        if: matrix.build_target != ''
+        shell: bash
+        run: rustup target add "${{ matrix.build_target }}"
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -430,6 +444,9 @@ jobs:
           if [ -f src-tauri/tauri.windows-prerelease.conf.json ]; then
             args+=(-c src-tauri/tauri.windows-prerelease.conf.json)
           fi
+          if [[ -n "${{ matrix.build_target }}" ]]; then
+            args+=(--target "${{ matrix.build_target }}")
+          fi
           pnpm exec tauri build "${args[@]}"
 
       - name: Build bundles (without updater artifacts)
@@ -450,7 +467,25 @@ jobs:
           if [ -f src-tauri/tauri.windows-prerelease.conf.json ]; then
             args+=(-c src-tauri/tauri.windows-prerelease.conf.json)
           fi
+          if [[ -n "${{ matrix.build_target }}" ]]; then
+            args+=(--target "${{ matrix.build_target }}")
+          fi
           pnpm exec tauri build "${args[@]}"
+
+      - name: Collect cross-compiled bundle artifacts
+        if: ${{ matrix.build_target != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src_dir="src-tauri/target/${{ matrix.build_target }}/release/bundle"
+          if [ ! -d "$src_dir" ]; then
+            echo "[ERROR] Cross-compiled bundle directory not found: $src_dir" >&2
+            exit 1
+          fi
+          dest_dir="src-tauri/target/release/bundle"
+          mkdir -p "$dest_dir"
+          cp -R "${src_dir}/." "${dest_dir}/"
+          echo "[INFO] Copied cross-compiled bundles from $src_dir to $dest_dir"
 
       - name: Normalize Linux AppImage runtime
         if: matrix.os == 'ubuntu-latest'
@@ -563,7 +598,17 @@ jobs:
           import tempfile
           import time
 
+          import platform
           binary = sys.argv[1]
+          lipo = subprocess.run(["lipo", "-archs", binary], capture_output=True, text=True, check=True)
+          arches = lipo.stdout.split()
+          host_arch = platform.machine()
+          print(f"[INFO] Binary arches: {arches}, host arch: {host_arch}")
+          if "arm64" not in arches:
+              raise SystemExit(f"[ERROR] Expected arm64 macOS slice, got: {arches}")
+          if host_arch not in arches:
+              print("[INFO] Cross-compiled binary arch differs from host runner arch; lipo arch check passed, skipping Popen execution.")
+              raise SystemExit(0)
           log_path = pathlib.Path(tempfile.gettempdir()) / "lessai-macos-smoke.log"
           with log_path.open("wb") as log_file:
               proc = subprocess.Popen([binary], stdout=log_file, stderr=subprocess.STDOUT)
@@ -615,6 +660,17 @@ jobs:
           set -euo pipefail
 
           arch_raw="$(uname -m || true)"
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            mac_app_bin="$(find src-tauri/target/release/bundle/macos -type f -path '*.app/Contents/MacOS/*' | head -n 1 || true)"
+            if [ -n "$mac_app_bin" ]; then
+              lipo_archs="$(lipo -archs "$mac_app_bin")"
+              case "$lipo_archs" in
+                *arm64*) arch_raw="arm64" ;;
+                *x86_64*) arch_raw="x86_64" ;;
+              esac
+              echo "[INFO] Binary lipo arches ($mac_app_bin): $lipo_archs -> $arch_raw"
+            fi
+          fi
           arch="${arch_raw}"
           case "${arch_raw}" in
             x86_64|amd64) arch="x86_64" ;;
