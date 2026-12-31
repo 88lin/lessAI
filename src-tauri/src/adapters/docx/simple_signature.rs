@@ -23,7 +23,7 @@ pub(super) fn append_start_signature(signature: &mut String, prefix: char, event
         signature.push_str(std::str::from_utf8(attr.key.as_ref()).unwrap_or("?"));
         signature.push('=');
         let value = attr
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map(|value| value.into_owned())
             .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned());
         signature.push_str(&value);

@@ -304,6 +304,22 @@ export function getLatestSuggestion(session: DocumentSession) {
   );
 }
 
+export function getLatestSuggestionForUnit(
+  session: DocumentSession,
+  rewriteUnitId: string
+) {
+  const candidates = session.suggestions.filter(
+    (suggestion) => suggestion.rewriteUnitId === rewriteUnitId
+  );
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  return candidates.reduce((latest, current) =>
+    current.sequence > latest.sequence ? current : latest
+  );
+}
+
 export function formatRewriteUnitStatus(
   session: DocumentSession,
   rewriteUnit: RewriteUnit,

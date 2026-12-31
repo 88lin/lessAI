@@ -345,9 +345,5 @@ pub fn has_trailing_spaces_per_line(text: &str) -> bool {
         index += 1;
     }
 
-    if bytes.len() > line_start && matches!(bytes[bytes.len() - 1], b' ' | b'\t') {
-        return true;
-    }
-
-    false
+    bytes.len() > line_start && matches!(bytes[bytes.len() - 1], b' ' | b'\t')
 }

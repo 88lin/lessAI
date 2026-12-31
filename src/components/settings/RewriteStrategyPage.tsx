@@ -2,6 +2,7 @@ import { memo } from "react";
 import type { AppSettings } from "../../lib/types";
 import { MODE_OPTIONS, PRESET_OPTIONS } from "../../lib/constants";
 import { StatusBadge } from "../StatusBadge";
+import { DraftNumberInput } from "./DraftNumberInput";
 
 interface RewriteStrategyPageProps {
   settings: AppSettings;
@@ -15,6 +16,9 @@ interface RewriteStrategyPageProps {
     key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch",
     value: string
   ) => void;
+  onBlurNumberSetting?: (
+    key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch"
+  ) => void;
 }
 
 export const RewriteStrategyPage = memo(function RewriteStrategyPage({
@@ -25,7 +29,8 @@ export const RewriteStrategyPage = memo(function RewriteStrategyPage({
   onUpdateSegmentationPreset,
   onUpdateRewriteHeadings,
   onUpdateRewriteMode,
-  onUpdateNumberSetting
+  onUpdateNumberSetting,
+  onBlurNumberSetting
 }: RewriteStrategyPageProps) {
   return (
     <div className="settings-page">
@@ -148,15 +153,15 @@ export const RewriteStrategyPage = memo(function RewriteStrategyPage({
           <span>单批处理单元数</span>
           <strong>{settings.unitsPerBatch}</strong>
         </div>
-        <input
-          type="number"
+        <DraftNumberInput
           min={1}
           step={1}
           value={settings.unitsPerBatch}
           onChange={(event) => onUpdateNumberSetting("unitsPerBatch", event.target.value)}
+          onBlur={() => onBlurNumberSetting?.("unitsPerBatch")}
         />
         <span className="workspace-hint">
-          该值表示一次模型调用中最多包含多少个改写单元；它不同于并发数，并发数控制同时运行多少次批量调用。
+          该值表示一次模型调用中最多包含多少个改写单元；它不同于并发数，并发数控制同时运行多少次批量调用。并发上限指同时进行的请求批次数（默认并发 2、单批 1 即同时最多 2 个改写单元）。
         </span>
       </div>
     </div>

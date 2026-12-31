@@ -1,8 +1,7 @@
 import { useCallback } from "react";
-import type { AppSettings, DocumentSession, PromptTemplate, ProviderCheckResult } from "../../lib/types";
+import type { AppSettings, DocumentSession, ProviderCheckResult } from "../../lib/types";
 import { isSettingsReady, readableError } from "../../lib/helpers";
 import { saveSettings, testProvider } from "../../lib/api";
-import { isDemoRuntime } from "../../lib/runtimeMode";
 import type {
   RefreshSessionState,
   ShowNotice,
@@ -28,137 +27,28 @@ export function useSettingsHandlers(options: {
     showNotice,
     withBusy,
     closeSettings,
-    readSegmentationPresetLockedReason,
     refreshSessionState
   } = options;
 
-  const handleUpdateStringSetting = useCallback(
-    (key: "baseUrl" | "apiKey" | "model" | "updateProxy", value: string) => {
-      if (isDemoRuntime() && key === "updateProxy") {
-        return;
-      }
-      if (key !== "updateProxy") {
-        setProviderStatus(null);
-      }
-      setSettings((current) => ({ ...current, [key]: value }));
-    },
-    [setProviderStatus, setSettings]
-  );
+  const handleSaveSettings = useCallback(async (draft?: AppSettings) => {
+    const target = draft ?? settings;
+    if (
+      !Number.isFinite(target.timeoutMs) ||
+      target.timeoutMs < 1_000 ||
+      !Number.isFinite(target.unitsPerBatch) ||
+      target.unitsPerBatch < 1
+    ) {
+      showNotice("error", "保存失败：请检查超时（不少于 1000 毫秒）和单批处理单元数（不少于 1）。");
+      return;
+    }
 
-  const handleUpdateNumberSetting = useCallback(
-    (
-      key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch",
-      value: string
-    ) => {
-      const parsed =
-        key === "timeoutMs" || key === "maxConcurrency" || key === "unitsPerBatch"
-          ? Number.parseInt(value, 10)
-          : Number.parseFloat(value);
-
-      if (!Number.isFinite(parsed)) {
-        return;
-      }
-
-      setProviderStatus(null);
-      setSettings((current) => ({
-        ...current,
-        [key]:
-          key === "timeoutMs"
-            ? Math.max(1_000, parsed)
-            : key === "maxConcurrency"
-              ? Math.max(1, Math.min(8, parsed))
-              : key === "unitsPerBatch"
-                ? Math.max(1, parsed)
-              : Math.max(0, Math.min(2, parsed))
-      }));
-    },
-    [setProviderStatus, setSettings]
-  );
-
-  const handleUpdateSegmentationPreset = useCallback(
-    (value: AppSettings["segmentationPreset"]) => {
-      const lockedReason = readSegmentationPresetLockedReason();
-      if (lockedReason) {
-        showNotice("warning", lockedReason);
-        return;
-      }
-      setProviderStatus(null);
-      setSettings((current) => ({ ...current, segmentationPreset: value }));
-    },
-    [readSegmentationPresetLockedReason, setProviderStatus, setSettings, showNotice]
-  );
-
-  const handleUpdateRewriteHeadings = useCallback(
-    (value: boolean) => {
-      const lockedReason = readSegmentationPresetLockedReason();
-      if (lockedReason) {
-        showNotice("warning", lockedReason);
-        return;
-      }
-      setProviderStatus(null);
-      setSettings((current) => ({ ...current, rewriteHeadings: value }));
-    },
-    [readSegmentationPresetLockedReason, setProviderStatus, setSettings, showNotice]
-  );
-
-  const handleUpdateRewriteMode = useCallback(
-    (value: AppSettings["rewriteMode"]) => {
-      setProviderStatus(null);
-      setSettings((current) => ({ ...current, rewriteMode: value }));
-    },
-    [setProviderStatus, setSettings]
-  );
-
-  const handleUpdatePromptPresetId = useCallback(
-    (value: AppSettings["promptPresetId"]) => {
-      setSettings((current) => ({ ...current, promptPresetId: value }));
-    },
-    [setSettings]
-  );
-
-  const handleUpsertCustomPrompt = useCallback(
-    (template: PromptTemplate) => {
-      setSettings((current) => {
-        const existingIndex = current.customPrompts.findIndex(
-          (item) => item.id === template.id
-        );
-        const nextPrompts =
-          existingIndex >= 0
-            ? current.customPrompts.map((item) =>
-                item.id === template.id ? template : item
-              )
-            : [...current.customPrompts, template];
-
-        return { ...current, customPrompts: nextPrompts };
-      });
-    },
-    [setSettings]
-  );
-
-  const handleDeleteCustomPrompt = useCallback(
-    (templateId: string) => {
-      setSettings((current) => {
-        const nextPrompts = current.customPrompts.filter(
-          (item) => item.id !== templateId
-        );
-        const nextPresetId =
-          current.promptPresetId === templateId
-            ? "humanizer_zh"
-            : current.promptPresetId;
-        return { ...current, customPrompts: nextPrompts, promptPresetId: nextPresetId };
-      });
-    },
-    [setSettings]
-  );
-
-  const handleSaveSettings = useCallback(async () => {
     const shouldRefreshCurrentSession =
       !!currentSession &&
-      (currentSession.segmentationPreset !== settings.segmentationPreset ||
-        currentSession.rewriteHeadings !== settings.rewriteHeadings);
+      (currentSession.segmentationPreset !== target.segmentationPreset ||
+        currentSession.rewriteHeadings !== target.rewriteHeadings);
 
     try {
-      const saved = await withBusy("save-settings", () => saveSettings(settings));
+      const saved = await withBusy("save-settings", () => saveSettings(target));
       setSettings(saved);
 
       if (shouldRefreshCurrentSession && currentSession) {
@@ -173,7 +63,7 @@ export function useSettingsHandlers(options: {
           return;
         }
       } else {
-        showNotice("success", "配置已保存，后续打开的文档会沿用当前接口与模型。");
+        showNotice("success", "配置已保存，后续改写与选区处理将使用当前接口与提示词。");
       }
 
       if (isSettingsReady(saved)) {
@@ -192,9 +82,10 @@ export function useSettingsHandlers(options: {
     withBusy
   ]);
 
-  const handleTestProvider = useCallback(async () => {
+  const handleTestProvider = useCallback(async (draft?: AppSettings) => {
+    const target = draft ?? settings;
     try {
-      const result = await withBusy("test-provider", () => testProvider(settings));
+      const result = await withBusy("test-provider", () => testProvider(target));
       setProviderStatus(result);
       showNotice(result.ok ? "success" : "warning", result.message);
     } catch (error) {
@@ -204,14 +95,6 @@ export function useSettingsHandlers(options: {
   }, [settings, setProviderStatus, showNotice, withBusy]);
 
   return {
-    handleUpdateStringSetting,
-    handleUpdateNumberSetting,
-    handleUpdateSegmentationPreset,
-    handleUpdateRewriteHeadings,
-    handleUpdateRewriteMode,
-    handleUpdatePromptPresetId,
-    handleUpsertCustomPrompt,
-    handleDeleteCustomPrompt,
     handleSaveSettings,
     handleTestProvider
   } as const;

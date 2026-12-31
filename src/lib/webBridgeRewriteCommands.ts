@@ -1,4 +1,5 @@
 import { callChatModel, ensureSettingsReady } from "./webBridgeModelApi";
+import { resolvePromptTemplateContent } from "./promptPresets";
 import {
   WEB_DOCUMENT_FORMAT,
   buildRewriteUnitRequestFromSlots,
@@ -125,7 +126,8 @@ export function createRewriteCommands(deps: RewriteCommandDeps) {
       paused: false,
       cancelled: false,
       nextBatchToken: 1,
-      controllers: new Map()
+      controllers: new Map(),
+      consecutiveFailures: 0
     };
     deps.autoJobs.set(sessionId, job);
     session.status = "running";
@@ -232,7 +234,7 @@ export function createRewriteCommands(deps: RewriteCommandDeps) {
     );
     const raw = await callChatModel(
       settings,
-      rewriteUnitSystemPrompt(),
+      rewriteUnitSystemPrompt(resolvePromptTemplateContent(settings)),
       rewriteUnitUserPrompt(request)
     );
     const response = parseRewriteUnitResponse(request, raw);
@@ -295,7 +297,7 @@ export function createRewriteCommands(deps: RewriteCommandDeps) {
     );
     const raw = await callChatModel(
       settings,
-      rewriteUnitSystemPrompt(),
+      rewriteUnitSystemPrompt(resolvePromptTemplateContent(settings)),
       rewriteUnitUserPrompt(request)
     );
     const response = parseRewriteUnitResponse(request, raw);

@@ -13,6 +13,7 @@ pub struct AppSettings {
     pub update_proxy: String,
     pub timeout_ms: u64,
     pub temperature: f32,
+    pub thinking_effort: ThinkingEffort,
     pub segmentation_preset: SegmentationPreset,
     pub rewrite_headings: bool,
     pub rewrite_mode: RewriteMode,
@@ -45,12 +46,13 @@ pub struct PromptTemplate {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            base_url: "https://cliproxy.eqing.tech/v1".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: String::new(),
-            model: "gpt-5.5".to_string(),
+            model: "deepseek-flash".to_string(),
             update_proxy: String::new(),
-            timeout_ms: 45_000,
-            temperature: 0.8,
+            timeout_ms: 180_000,
+            temperature: 1.0,
+            thinking_effort: ThinkingEffort::Low,
             segmentation_preset: SegmentationPreset::Sentence,
             rewrite_headings: false,
             rewrite_mode: RewriteMode::Auto,
@@ -60,6 +62,15 @@ impl Default for AppSettings {
             custom_prompts: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    Off,
+    Low,
+    Medium,
+    High,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

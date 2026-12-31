@@ -283,6 +283,25 @@ export function markUnitsRunning(
   updateSessionTimestamp(session);
 }
 
+export function markBatchFailedUnitsContinue(
+  session: DocumentSession,
+  rewriteUnitIds: string[],
+  error: string,
+  updateSessionTimestamp: (session: DocumentSession) => void
+) {
+  const idSet = new Set(rewriteUnitIds);
+  for (const unit of session.rewriteUnits) {
+    if (idSet.has(unit.id)) {
+      unit.status = "failed";
+      unit.errorMessage = error;
+    }
+  }
+  if (session.status !== "paused") {
+    session.status = "running";
+  }
+  updateSessionTimestamp(session);
+}
+
 export function markBatchFailure(
   session: DocumentSession,
   rewriteUnitIds: string[],

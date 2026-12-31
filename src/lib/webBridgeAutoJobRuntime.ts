@@ -5,6 +5,11 @@ import {
   type SessionEventPayload
 } from "./constants";
 import { emitRuntimeEvent } from "./runtimeEvents";
+import {
+  MAX_CONSECUTIVE_BATCH_FAILURES,
+  isFatalModelError
+} from "./modelRequest";
+import { markBatchFailedUnitsContinue } from "./webBridgeSessionUtils";
 import type { DocumentSession, RewriteProgress, RunningState } from "./types";
 
 export interface CompletedRewriteUnitPayload {
@@ -28,6 +33,7 @@ export interface WebAutoJob {
   cancelled: boolean;
   nextBatchToken: number;
   controllers: Map<number, AbortController>;
+  consecutiveFailures: number;
 }
 
 interface AutoJobRuntimeDeps {
@@ -220,11 +226,35 @@ export function createAutoJobRuntime(deps: AutoJobRuntimeDeps) {
             return;
           }
           if (result.kind === "failed") {
-            deps.markBatchFailure(activeSession, result.rewriteUnitIds, result.error);
-            stopCurrentJob(sessionId, job);
-            await emitRewriteFailed(sessionId, result.error);
+            job.consecutiveFailures += 1;
+            const fatal =
+              isFatalModelError(result.error) ||
+              job.consecutiveFailures >= MAX_CONSECUTIVE_BATCH_FAILURES;
+            if (fatal) {
+              deps.markBatchFailure(
+                activeSession,
+                result.rewriteUnitIds,
+                result.error
+              );
+              stopCurrentJob(sessionId, job);
+              const failedCount = activeSession.rewriteUnits.filter(
+                (unit) => unit.status === "failed"
+              ).length;
+              const message = `自动批处理已停止（已完成片段保留；失败 ${failedCount} 个片段可稍后重试）：${result.error}`;
+              await emitRewriteProgress(activeSession, job, "failed");
+              await emitRewriteFailed(sessionId, message);
+              return;
+            }
+            markBatchFailedUnitsContinue(
+              activeSession,
+              result.rewriteUnitIds,
+              result.error,
+              deps.updateSessionTimestamp
+            );
+            await emitRewriteProgress(activeSession, job, "running");
             return;
           }
+          job.consecutiveFailures = 0;
           job.completedUnits += result.completed.length;
           await emitRewriteUnitCompleted(sessionId, result.completed);
           if (isCurrentJob(sessionId, job)) {
@@ -241,9 +271,21 @@ export function createAutoJobRuntime(deps: AutoJobRuntimeDeps) {
         deps.clearRunningUnits(session);
         session.status = deps.computeSessionState(session);
         deps.updateSessionTimestamp(session);
-        await emitRewriteProgress(session, job, session.status);
-        await emitRewriteFinished(sessionId);
+        const finalState = session.status;
+        await emitRewriteProgress(session, job, finalState);
         deleteCurrentJob(sessionId, job);
+        if (finalState === "failed") {
+          const failedUnits = session.rewriteUnits.filter(
+            (unit) => unit.status === "failed"
+          );
+          const firstError = failedUnits.find((unit) => unit.errorMessage)?.errorMessage ?? "未知错误";
+          await emitRewriteFailed(
+            sessionId,
+            `部分片段改写失败（失败 ${failedUnits.length} 个，其余已完成片段已保留）。首个错误：${firstError}。可对失败片段点击“重试”，或再次开始自动批处理补跑失败片段。`
+          );
+        } else {
+          await emitRewriteFinished(sessionId);
+        }
         return;
       }
 

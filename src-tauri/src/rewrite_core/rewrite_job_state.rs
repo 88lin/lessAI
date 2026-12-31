@@ -207,6 +207,22 @@ pub(crate) fn mark_session_failed(
     })
 }
 
+pub(crate) fn mark_auto_units_failed_continue(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    rewrite_unit_ids: &[String],
+    error: &str,
+) -> Result<(), String> {
+    mutate_stored_session_now(app, state, session_id, |session| {
+        update_target_units(session, rewrite_unit_ids, RewriteUnitStatus::Failed, Some(error))?;
+        if session.status != RunningState::Paused {
+            session.status = RunningState::Running;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn mark_auto_batch_failed(
     app: &AppHandle,
     state: &AppState,

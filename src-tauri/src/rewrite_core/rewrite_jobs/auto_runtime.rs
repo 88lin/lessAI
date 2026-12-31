@@ -4,8 +4,9 @@ use log::error;
 use tauri::AppHandle;
 
 use crate::{
-    models::{AppSettings, RewriteMode},
+    models::{AppSettings, RewriteMode, RewriteUnitStatus, RunningState},
     rewrite_job_state::finalize_auto_session,
+    session_access::{access_current_session, CurrentSessionRequest},
     state::{AppState, JobControl},
 };
 
@@ -153,8 +154,17 @@ impl<'a> AutoLoopRuntime<'a> {
     }
 
     pub(super) fn finish_successfully(&mut self) -> Result<(), String> {
-        let result = finalize_auto_session(self.app, self.state, self.session_id).map(|_| ());
-        self.session_result(result)
+        match finalize_auto_session(self.app, self.state, self.session_id) {
+            Ok(RunningState::Failed) => {
+                let summary = partial_failure_summary(self.app, self.state, self.session_id)
+                    .unwrap_or_else(|_| {
+                        "部分片段改写失败，其余已完成片段已保留，可对失败片段重试。".to_string()
+                    });
+                Err(summary)
+            }
+            Ok(_) => Ok(()),
+            Err(error) => self.session_result(Err(error)),
+        }
     }
 
     fn emit_current_progress(&self) -> Result<(), String> {
@@ -200,6 +210,32 @@ where
             Err(error) => Err(error),
         },
     }
+}
+
+fn partial_failure_summary(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+) -> Result<String, String> {
+    access_current_session(
+        CurrentSessionRequest::stored(app, state, session_id),
+        |session| {
+            let failed_units = session
+                .rewrite_units
+                .iter()
+                .filter(|unit| unit.status == RewriteUnitStatus::Failed)
+                .collect::<Vec<_>>();
+            let first_error = failed_units
+                .iter()
+                .filter_map(|unit| unit.error_message.as_deref())
+                .find(|msg| !msg.trim().is_empty())
+                .unwrap_or("未知错误");
+            Ok(format!(
+                "部分片段改写失败（失败 {} 个，其余已完成片段已保留）。首个错误：{first_error}。可对失败片段点击“重试”，或再次开始自动批处理补跑失败片段。",
+                failed_units.len()
+            ))
+        },
+    )
 }
 
 fn emit_auto_progress(

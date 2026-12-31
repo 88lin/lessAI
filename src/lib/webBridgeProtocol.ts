@@ -1,4 +1,5 @@
 import type { DocumentSession, SlotUpdate, WritebackSlot } from "./types";
+import { extractJsonObjectString } from "./modelRequest";
 import { mergedTextFromSlots } from "./webBridgeSessionUtils";
 
 function randomId(prefix: string) {
@@ -61,23 +62,40 @@ export interface RewriteBatchResponsePayload {
   results: RewriteUnitResponsePayload[];
 }
 
-export function rewriteUnitSystemPrompt() {
+function styleInstructionBlock(stylePrompt?: string) {
+  const trimmed = (stylePrompt ?? "").trim();
+  if (!trimmed) return "";
   return (
+    "【改写风格与规则（用户选择的提示词模板）】\n" +
+    `${trimmed}\n\n` +
+    "【最高优先级执行要求（覆盖上面模板中的输出格式、标签或附加说明要求）】\n" +
+    "只应用上面模板的改写思路与语言风格；上面模板中凡涉及“标记为修改后/改写后”“输出所做更改”“输出分析过程”“先给说明再给结果”等格式要求一律忽略，只把最终改写后的正文文本写入对应槽位的 text 字段。\n\n"
+  );
+}
+
+export function rewriteUnitSystemPrompt(stylePrompt?: string) {
+  return (
+    styleInstructionBlock(stylePrompt) +
     "你是文档改写助手。请只返回 JSON，格式必须为 " +
     `${UNIT_RESPONSE_FORMAT}。` +
     "只能改写 editable=true 的 slot；locked slot 只能用于理解上下文，不能出现在 updates 中。" +
-    "slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它。" +
+    "每个含文字的 editable=true 的 slot_id 都必须在 updates 中出现且只出现一次。" +
+    "slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它，也不要并入 text。" +
+    "text 字段只放改写后的正文，不要带“修改后：”“改写后：”等标签或任何说明。" +
     "必须原样返回 rewriteUnitId，不要输出解释或 Markdown 代码块。"
   );
 }
 
-export function rewriteBatchSystemPrompt() {
+export function rewriteBatchSystemPrompt(stylePrompt?: string) {
   return (
+    styleInstructionBlock(stylePrompt) +
     "你是文档批量改写助手。请只返回 JSON，格式必须为 " +
     `${BATCH_RESPONSE_FORMAT}。` +
-    "必须原样返回 batchId。results 的顺序必须与输入 units 顺序完全一致。" +
+    "必须原样返回 batchId。results 的数量必须与输入 units 数量一致，顺序与输入 units 顺序完全一致，并原样返回每个 rewriteUnitId。" +
     "每个结果只能改写本 unit 中 editable=true 的 slot；locked slot 只能用于理解上下文，不能出现在 updates 中。" +
-    "slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它。" +
+    "每个含文字的 editable=true 的 slot_id 都必须出现在该 unit 的 updates 中且只出现一次。" +
+    "slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它，也不要并入 text。" +
+    "text 字段只放改写后的正文，不要带“修改后：”“改写后：”等标签或任何说明。" +
     "不要输出解释、注释或 Markdown 代码块。"
   );
 }
@@ -91,9 +109,14 @@ export function rewriteBatchUserPrompt(request: RewriteBatchRequestPayload) {
 }
 
 export function parseRawJsonObject(raw: string, errorPrefix: string) {
+  const extracted = extractJsonObjectString(raw);
+  if (!extracted) {
+    throw new Error(`${errorPrefix}：未找到合法的 JSON 对象。`);
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(extracted);
   } catch (error) {
     throw new Error(
       `${errorPrefix}：${error instanceof Error ? error.message : String(error)}`
@@ -205,6 +228,27 @@ export function validateSlotUpdates(request: RewriteUnitRequestPayload, updates:
   }
 }
 
+function hasWordCharacters(text: string) {
+  return /[\p{L}\p{N}]/u.test(text);
+}
+
+export function validateRequiredEditableSlots(
+  request: RewriteUnitRequestPayload,
+  updates: RawSlotUpdatePayload[]
+) {
+  const present = new Set(updates.map((update) => update.slotId));
+  const missing = request.slots
+    .filter(
+      (slot) => slot.editable && hasWordCharacters(slot.text) && !present.has(slot.slotId)
+    )
+    .map((slot) => slot.slotId);
+  if (missing.length > 0) {
+    throw new Error(
+      `模型未返回全部待改写槽位（缺失 slot_id：${missing.join(", ")}）。`
+    );
+  }
+}
+
 export function parseRewriteUnitResponse(
   request: RewriteUnitRequestPayload,
   raw: string
@@ -216,6 +260,7 @@ export function parseRewriteUnitResponse(
     );
   }
   validateSlotUpdates(request, parsed.updates);
+  validateRequiredEditableSlots(request, parsed.updates);
   return {
     rewriteUnitId: parsed.rewriteUnitId,
     updates: parsed.updates.map((update) => ({ slotId: update.slotId, text: update.text }))
@@ -246,6 +291,7 @@ export function parseRewriteBatchResponse(
       );
     }
     validateSlotUpdates(unitRequest, result.updates);
+    validateRequiredEditableSlots(unitRequest, result.updates);
     results.push({
       rewriteUnitId: result.rewriteUnitId,
       updates: result.updates.map((update) => ({

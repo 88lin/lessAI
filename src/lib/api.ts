@@ -55,6 +55,10 @@ export async function testProvider(settings: AppSettings) {
   return invokeCommand<ProviderCheckResult>("test_provider", { settings });
 }
 
+export async function listProviderModels(settings: AppSettings) {
+  return invokeCommand<string[]>("list_provider_models", { settings });
+}
+
 export async function listReleaseVersions(proxy?: string) {
   return invokeCommand<ReleaseVersionSummary[]>("list_release_versions", { proxy });
 }

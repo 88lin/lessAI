@@ -1,16 +1,21 @@
 use std::error::Error as _;
+use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use serde_json::{json, Value};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use serde_json::Value;
 
 use crate::models::AppSettings;
 
-fn format_reqwest_error(error: reqwest::Error) -> String {
+use super::request_body;
+
+const MAX_HTTP_RETRIES: usize = 2;
+
+pub(super) fn format_reqwest_error(error: &reqwest::Error) -> String {
     let mut lines = Vec::new();
     lines.push(error.to_string());
 
     if error.is_timeout() {
-        lines.push("提示：请求超时。可以在设置里把“超时（毫秒）”调大（例如 120000）。".to_string());
+        lines.push("提示：请求超时。可以在设置里把“超时（毫秒）”调大（例如 180000）。".to_string());
     }
 
     if error.is_connect() {
@@ -22,7 +27,7 @@ fn format_reqwest_error(error: reqwest::Error) -> String {
 
     if error.is_request() {
         lines.push(
-            "提示：请求构造失败。请检查 Base URL 格式是否正确（建议只填根地址或 /v1）。"
+            "提示：请求构造失败。请检查 Base URL 格式是否正确（建议填根地址或版本路径，如 /v1、/v4）。"
                 .to_string(),
         );
     }
@@ -47,6 +52,24 @@ fn format_reqwest_error(error: reqwest::Error) -> String {
     lines.join("\n")
 }
 
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 409 | 425 | 429 | 500 | 502 | 503 | 504
+    )
+}
+
+fn retry_delay_ms(attempt: usize, retry_after: Option<&str>) -> u64 {
+    if let Some(raw) = retry_after {
+        if let Ok(seconds) = raw.trim().parse::<f64>() {
+            if seconds.is_finite() && seconds >= 0.0 {
+                return ((seconds * 1000.0).ceil() as u64).min(30_000);
+            }
+        }
+    }
+    (1000u64.saturating_mul(1u64 << attempt.min(4))).min(15_000)
+}
+
 pub(super) async fn call_chat_model(
     client: &reqwest::Client,
     settings: &AppSettings,
@@ -54,23 +77,66 @@ pub(super) async fn call_chat_model(
     user_prompt: &str,
     temperature: f32,
 ) -> Result<String, String> {
-    let response =
-        send_chat_request(client, settings, system_prompt, user_prompt, temperature).await?;
+    let mut last_error: Option<String> = None;
 
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let body = response.text().await.map_err(format_reqwest_error)?;
+    for attempt in 0..=MAX_HTTP_RETRIES {
+        match send_chat_request(client, settings, system_prompt, user_prompt, temperature).await {
+            Ok(response) => {
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
 
-    if !status.is_success() {
-        return Err(format_chat_api_error(status, &body));
+                match response.text().await {
+                    Ok(body) => {
+                        if status.is_success() {
+                            return parse_chat_response_body(&content_type, &body);
+                        }
+
+                        if is_retryable_http_status(status) && attempt < MAX_HTTP_RETRIES {
+                            let delay = retry_delay_ms(attempt, retry_after.as_deref());
+                            last_error = Some(format_chat_api_error(status, &body));
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            continue;
+                        }
+                        return Err(format_chat_api_error(status, &body));
+                    }
+                    Err(error) => {
+                        let retryable = (error.is_timeout() || error.is_connect())
+                            && attempt < MAX_HTTP_RETRIES;
+                        let formatted = format_reqwest_error(&error);
+                        if retryable {
+                            last_error = Some(formatted);
+                            tokio::time::sleep(Duration::from_millis(retry_delay_ms(attempt, None)))
+                                .await;
+                            continue;
+                        }
+                        return Err(formatted);
+                    }
+                }
+            }
+            Err(error) => {
+                let retryable = (error.is_timeout() || error.is_connect()) && attempt < MAX_HTTP_RETRIES;
+                let formatted = format_reqwest_error(&error);
+                if retryable {
+                    last_error = Some(formatted);
+                    tokio::time::sleep(Duration::from_millis(retry_delay_ms(attempt, None))).await;
+                    continue;
+                }
+                return Err(formatted);
+            }
+        }
     }
 
-    parse_chat_response_body(&content_type, &body)
+    Err(last_error.unwrap_or_else(|| "模型调用失败：请求未完成。".to_string()))
 }
 
 fn parse_chat_response_body(content_type: &str, body: &str) -> Result<String, String> {
@@ -87,25 +153,17 @@ async fn send_chat_request(
     system_prompt: &str,
     user_prompt: &str,
     temperature: f32,
-) -> Result<reqwest::Response, String> {
-    let request_body = json!({
-        "model": settings.model,
-        "temperature": temperature,
-        "messages": [
-            {
-                "role": "system",
-                "content": system_prompt
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ]
-    });
+) -> Result<reqwest::Response, reqwest::Error> {
+    let request_body = request_body::build_chat_request_body(
+        settings,
+        system_prompt,
+        user_prompt,
+        temperature,
+    );
 
     client
-        .post(chat_url(&settings.base_url))
-        .header(AUTHORIZATION, format!("Bearer {}", settings.api_key))
+        .post(request_body::chat_url(&settings.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", settings.api_key.trim()))
         .header(CONTENT_TYPE, "application/json")
         .header(
             ACCEPT,
@@ -114,7 +172,6 @@ async fn send_chat_request(
         .json(&request_body)
         .send()
         .await
-        .map_err(format_reqwest_error)
 }
 
 fn parse_json_chat_response_body(body: &str) -> Result<String, String> {
@@ -126,8 +183,8 @@ fn parse_json_chat_response_body(body: &str) -> Result<String, String> {
         serde_json::from_str(trimmed).map_err(|error| format!("响应解析失败：{error}"))?;
 
     // 中转 API 可能返回非 OpenAI 标准格式的错误，先检查。
-    // 仅在没有 choices 数组时才视为错误，避免将正常响应中的非 error 字段误判。
-    if value["choices"].as_array().is_none() {
+    // 仅在没有 choices 数组或 choices 为空时才视为错误，避免将正常响应中的非 error 字段误判。
+    if value["choices"].as_array().is_none_or(|arr| arr.is_empty()) {
         if let Some(error_message) = extract_api_error_message(trimmed) {
             return Err(format!("模型返回错误：{error_message}"));
         }
@@ -135,6 +192,28 @@ fn parse_json_chat_response_body(body: &str) -> Result<String, String> {
 
     if let Some(content) = extract_response_content(&value, ResponseContentMode::Json) {
         return sanitize_completion_text(Some(content));
+    }
+
+    let choice = &value["choices"][0];
+    let finish_reason = choice["finish_reason"].as_str().unwrap_or("");
+    if finish_reason == "content_filter" {
+        return Err("模型触发了内容安全过滤（content_filter），本段未返回结果。".to_string());
+    }
+    let reasoning = choice["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    if !reasoning.is_empty() {
+        return Err(
+            "模型只返回了思考过程、未返回最终正文（思考内容可能耗尽了输出额度）。请将“思考强度”调低（如“低”）后重试。"
+                .to_string(),
+        );
+    }
+    if finish_reason == "length" {
+        return Err(
+            "模型输出达到最大 Token 长度被截断（finish_reason=length）。建议减小“单批处理单元数”或降低“思考强度”。"
+                .to_string(),
+        );
     }
 
     // 响应解析失败时截取部分原文，帮助用户排查中转 API 兼容性。
@@ -185,6 +264,11 @@ fn parse_ndjson_chat_response_body(body: &str) -> Result<String, String> {
         let value: Value =
             serde_json::from_str(line).map_err(|error| format!("流式响应解析失败：{error}"))?;
         saw_json = true;
+        if value.get("error").is_some() {
+            let detail = extract_api_error_message(line)
+                .unwrap_or_else(|| line.chars().take(200).collect());
+            return Err(format!("模型流式返回错误：{detail}"));
+        }
         if let Some(delta) = extract_response_content(&value, ResponseContentMode::Stream) {
             merged.push_str(&delta);
         }
@@ -203,11 +287,16 @@ fn parse_sse_chat_response_body(body: &str) -> Result<String, String> {
 
     for raw_line in body.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+        if line.is_empty()
+            || line.starts_with(':')
+            || line.starts_with("event:")
+            || line.starts_with("id:")
+            || line.starts_with("retry:")
+        {
             continue;
         }
         if !line.starts_with("data:") {
-            return Err("流式响应解析失败：缺少 data 行。".to_string());
+            continue;
         }
 
         saw_data = true;
@@ -218,6 +307,11 @@ fn parse_sse_chat_response_body(body: &str) -> Result<String, String> {
 
         let value: Value =
             serde_json::from_str(payload).map_err(|error| format!("流式响应解析失败：{error}"))?;
+        if value.get("error").is_some() {
+            let detail = extract_api_error_message(payload)
+                .unwrap_or_else(|| payload.chars().take(200).collect());
+            return Err(format!("模型流式返回错误：{detail}"));
+        }
         if let Some(delta) = extract_response_content(&value, ResponseContentMode::Stream) {
             merged.push_str(&delta);
         }
@@ -230,7 +324,7 @@ fn parse_sse_chat_response_body(body: &str) -> Result<String, String> {
     sanitize_completion_text(Some(merged))
 }
 
-fn format_chat_api_error(status: reqwest::StatusCode, body: &str) -> String {
+pub(super) fn format_chat_api_error(status: reqwest::StatusCode, body: &str) -> String {
     let detail = extract_api_error_message(body)
         .or_else(|| {
             let trimmed = body.trim();
@@ -248,7 +342,7 @@ fn format_chat_api_error(status: reqwest::StatusCode, body: &str) -> String {
 pub(in crate::rewrite) fn extract_api_error_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
 
-    value["error"]["message"]
+    if let Some(message) = value["error"]["message"]
         .as_str()
         .or_else(|| value["error"].as_str())
         .or_else(|| value["message"].as_str())
@@ -256,6 +350,24 @@ pub(in crate::rewrite) fn extract_api_error_message(body: &str) -> Option<String
         .or_else(|| value["detail"].as_str())
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty())
+    {
+        return Some(message);
+    }
+
+    let base_resp = &value["base_resp"];
+    let status_code = base_resp["status_code"].as_i64()?;
+    if status_code != 0 {
+        if let Some(msg) = base_resp["status_msg"]
+            .as_str()
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+        {
+            return Some(msg.to_string());
+        }
+        return Some(format!("接口返回错误码 {status_code}"));
+    }
+
+    None
 }
 
 fn sanitize_completion_text(content: Option<String>) -> Result<String, String> {
@@ -295,21 +407,6 @@ fn body_looks_like_ndjson(body: &str) -> bool {
         return false;
     }
     false
-}
-
-fn normalize_base_url(base_url: &str) -> String {
-    base_url.trim().trim_end_matches('/').to_string()
-}
-
-fn chat_url(base_url: &str) -> String {
-    let normalized = normalize_base_url(base_url);
-    if normalized.ends_with("/chat/completions") {
-        normalized
-    } else if normalized.ends_with("/v1") {
-        format!("{normalized}/chat/completions")
-    } else {
-        format!("{normalized}/v1/chat/completions")
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -385,7 +482,45 @@ fn extract_text_field(value: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::body_preview;
+    use super::{
+        body_preview, extract_api_error_message, parse_stream_chat_response_body, retry_delay_ms,
+    };
+
+    #[test]
+    fn retry_delay_respects_retry_after_seconds_and_caps() {
+        assert_eq!(retry_delay_ms(0, Some("0")), 0);
+        assert_eq!(retry_delay_ms(0, Some("2")), 2000);
+        assert_eq!(retry_delay_ms(0, Some("120")), 30_000);
+        assert_eq!(retry_delay_ms(0, None), 1000);
+        assert_eq!(retry_delay_ms(1, None), 2000);
+    }
+
+    #[test]
+    fn base_resp_error_is_extracted_but_zero_code_is_ignored() {
+        assert_eq!(
+            extract_api_error_message(
+                r#"{"base_resp":{"status_code":1004,"status_msg":"鉴权失败"},"choices":[]}"#
+            ),
+            Some("鉴权失败".to_string())
+        );
+        assert_eq!(
+            extract_api_error_message(r#"{"base_resp":{"status_code":0,"status_msg":""}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn sse_parser_ignores_event_and_id_lines_and_surfaces_stream_errors() {
+        let sse = ": keepalive\nevent: message\nid: 1\ndata: {\"choices\":[{\"delta\":{\"content\":\"改写\"}}]}\n\ndata: [DONE]\n";
+        assert_eq!(
+            parse_stream_chat_response_body(sse).expect("parse sse"),
+            "改写".to_string()
+        );
+
+        let err_sse = "event: error\ndata: {\"error\":{\"message\":\"限流\"}}\n";
+        let err = parse_stream_chat_response_body(err_sse).expect_err("expected stream error");
+        assert!(err.contains("限流"));
+    }
 
     #[test]
     fn body_preview_truncates_utf8_without_panicking() {

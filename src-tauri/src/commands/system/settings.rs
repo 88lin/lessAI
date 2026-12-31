@@ -18,3 +18,10 @@ pub async fn test_provider(
 ) -> Result<crate::models::ProviderCheckResult, String> {
     rewrite::test_provider(&settings).await
 }
+
+#[tauri::command]
+pub async fn list_provider_models(
+    settings: AppSettings,
+) -> Result<Vec<String>, String> {
+    rewrite::list_provider_models(&settings).await
+}

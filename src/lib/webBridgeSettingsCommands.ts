@@ -1,5 +1,10 @@
 import { DEFAULT_SETTINGS } from "./constants";
-import { callChatModel, ensureSettingsReady, validateSettings } from "./webBridgeModelApi";
+import {
+  callChatModel,
+  ensureSettingsReady,
+  listProviderModels,
+  validateSettings
+} from "./webBridgeModelApi";
 import type { AppSettings, ReleaseVersionSummary } from "./types";
 
 interface SettingsCommandDeps {
@@ -54,6 +59,14 @@ export function createSettingsCommands(deps: SettingsCommandDeps) {
     }
   }
 
+  async function listProviderModelsCommand(settings: AppSettings): Promise<string[]> {
+    return listProviderModels({
+      ...DEFAULT_SETTINGS,
+      ...settings,
+      customPrompts: Array.isArray(settings.customPrompts) ? settings.customPrompts : []
+    });
+  }
+
   async function listReleaseVersionsCommand(): Promise<ReleaseVersionSummary[]> {
     return [];
   }
@@ -70,6 +83,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps) {
     loadSettingsCommand,
     saveSettingsCommand,
     testProviderCommand,
+    listProviderModelsCommand,
     listReleaseVersionsCommand,
     switchReleaseVersionCommand,
     installSystemPackageReleaseCommand

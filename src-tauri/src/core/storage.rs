@@ -30,6 +30,14 @@ fn sessions_root(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn session_path(app: &AppHandle, session_id: &str) -> Result<PathBuf, String> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(format!("非法的会话 ID：{session_id}"));
+    }
     Ok(sessions_root(app)?.join(format!("{session_id}.json")))
 }
 
@@ -87,13 +95,27 @@ pub fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {
     }
 }
 
+fn migrate_legacy_model_settings(settings: &mut AppSettings) {
+    let model = settings.model.trim();
+    if matches!(
+        model,
+        "deepseek-chat"
+            | "deepseek-reasoner"
+            | "deepseek-v4-flash"
+            | "deepseek-v4-flash-vision-exp"
+    ) {
+        settings.model = "deepseek-flash".to_string();
+    }
+}
+
 fn load_settings_from_path(path: &Path) -> Result<AppSettings, String> {
     if !path.exists() {
         return Ok(AppSettings::default());
     }
 
-    let settings = read_json(path)
+    let mut settings: AppSettings = read_json(path)
         .map_err(|error| format!("读取配置文件失败（{}）：{error}", path.display()))?;
+    migrate_legacy_model_settings(&mut settings);
     validate_numeric_settings(&settings)
         .map_err(|error| format!("配置文件无效（{}）：{error}", path.display()))?;
     Ok(settings)
@@ -225,6 +247,30 @@ mod tests {
 
         assert!(error.contains("settings.json"));
         assert!(error.contains("small"));
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn load_settings_migrates_discontinued_deepseek_model_names() {
+        let root = unique_test_dir("load-settings-migrate-deepseek");
+        fs::create_dir_all(&root).expect("create root");
+
+        for legacy in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-v4-flash",
+        ] {
+            let path = root.join(format!("{legacy}.json"));
+            let payload = format!(
+                r#"{{"baseUrl":"https://api.deepseek.com/v1","apiKey":"k","model":"{legacy}"}}"#
+            );
+            fs::write(&path, payload).expect("write legacy settings");
+            let loaded = super::load_settings_from_path(&path).expect("load migrated settings");
+            assert_eq!(loaded.model, "deepseek-flash");
+            assert_eq!(loaded.timeout_ms, 180_000);
+            assert_eq!(loaded.thinking_effort, crate::models::ThinkingEffort::Low);
+        }
+
         cleanup_dir(&root);
     }
 

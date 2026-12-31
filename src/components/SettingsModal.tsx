@@ -1,14 +1,31 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import type {
   AppSettings,
   PromptTemplate,
   ProviderCheckResult,
-  ReleaseVersionSummary
+  ReleaseVersionSummary,
+  ThinkingEffort
 } from "../lib/types";
 import type { NoticeTone } from "../lib/constants";
-import { isSettingsReady } from "../lib/helpers";
+import { isSettingsReady, readableError } from "../lib/helpers";
 import { isDemoRuntime } from "../lib/runtimeMode";
+import { listProviderModels } from "../lib/api";
+import { applyProviderPreset } from "../lib/providerPresets";
+import {
+  applyDraftNumberBlur,
+  applyDraftNumberSetting,
+  applyDraftPromptPresetId,
+  applyDraftRewriteHeadings,
+  applyDraftRewriteMode,
+  applyDraftSegmentationPreset,
+  applyDraftStringSetting,
+  applyDraftThinkingEffort,
+  deleteDraftCustomPrompt,
+  isDraftDirty,
+  providerTestFingerprint,
+  upsertDraftCustomPrompt
+} from "../lib/settingsDraft";
 import { ActionButton } from "./ActionButton";
 import type { ConfirmModalOptions } from "./ConfirmModal";
 import { StatusBadge } from "./StatusBadge";
@@ -29,20 +46,6 @@ interface SettingsModalProps {
   /** 锁定原因提示，用于 UI 解释与 title */
   segmentationPresetLockedReason: string;
   onClose: () => void;
-  onUpdateStringSetting: <K extends "baseUrl" | "apiKey" | "model" | "updateProxy">(
-    key: K,
-    value: string
-  ) => void;
-  onUpdateNumberSetting: (
-    key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch",
-    value: string
-  ) => void;
-  onUpdateSegmentationPreset: (value: AppSettings["segmentationPreset"]) => void;
-  onUpdateRewriteHeadings: (value: boolean) => void;
-  onUpdateRewriteMode: (value: AppSettings["rewriteMode"]) => void;
-  onUpdatePromptPresetId: (value: AppSettings["promptPresetId"]) => void;
-  onUpsertCustomPrompt: (value: PromptTemplate) => void;
-  onDeleteCustomPrompt: (templateId: string) => void;
   currentVersion: string;
   releaseVersions: ReleaseVersionSummary[];
   selectedReleaseTag: string;
@@ -51,8 +54,8 @@ interface SettingsModalProps {
   releaseListLoadedAt: string | null;
   switchRequiresUpdaterManifest: boolean;
   onConfirm: (options: ConfirmModalOptions) => Promise<boolean>;
-  onTestProvider: () => void;
-  onSaveSettings: () => void;
+  onTestProvider: (draft: AppSettings) => void;
+  onSaveSettings: (draft: AppSettings) => void;
   onCheckUpdate: () => void;
   onRefreshReleaseVersions: () => void;
   onSelectReleaseTag: (tag: string) => void;
@@ -67,14 +70,6 @@ export const SettingsModal = memo(function SettingsModal({
   segmentationPresetLocked,
   segmentationPresetLockedReason,
   onClose,
-  onUpdateStringSetting,
-  onUpdateNumberSetting,
-  onUpdateSegmentationPreset,
-  onUpdateRewriteHeadings,
-  onUpdateRewriteMode,
-  onUpdatePromptPresetId,
-  onUpsertCustomPrompt,
-  onDeleteCustomPrompt,
   currentVersion,
   releaseVersions,
   selectedReleaseTag,
@@ -91,26 +86,72 @@ export const SettingsModal = memo(function SettingsModal({
   onSwitchSelectedRelease
 }: SettingsModalProps) {
   const [page, setPage] = useState<SettingsPage>("provider");
+  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [fetchModelsBusy, setFetchModelsBusy] = useState(false);
+  const [fetchModelsError, setFetchModelsError] = useState<string | null>(null);
   const autoLoadedVersionListRef = useRef(false);
+  const closeConfirmingRef = useRef(false);
+  const wasOpenRef = useRef(false);
   const demoRuntime = isDemoRuntime();
   const versionSettingsEnabled = !demoRuntime;
 
   useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setDraft(settings);
+      setPage("provider");
+      setTestedFingerprint(null);
+      setFetchModelsError(null);
+      setAvailableModels([]);
+    }
+    wasOpenRef.current = open;
+  }, [open, settings]);
+
+  const dirty = useMemo(() => isDraftDirty(draft, settings), [draft, settings]);
+
+  const handleRequestClose = useCallback(async () => {
+    if (!dirty) {
+      onClose();
+      return;
+    }
+    if (closeConfirmingRef.current) return;
+    closeConfirmingRef.current = true;
+    try {
+      const discard = await onConfirm({
+        title: "关闭前放弃未保存的修改？",
+        message:
+          "当前设置中有尚未保存的修改。直接关闭不会保存这些修改，后台改写也不会使用它们。\n\n如需保留，请先点击“取消”返回设置并点击底部“保存配置”。",
+        okLabel: "放弃修改并关闭",
+        cancelLabel: "继续编辑",
+        variant: "danger"
+      });
+      if (discard) {
+        setDraft(settings);
+        onClose();
+      }
+    } finally {
+      closeConfirmingRef.current = false;
+    }
+  }, [dirty, onClose, onConfirm, settings]);
+
+  useEffect(() => {
     if (!open) return;
     function handleKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (event.key === "Escape") {
-        onClose();
+        if (document.querySelectorAll('[role="dialog"]').length > 1) {
+          return;
+        }
+        event.stopPropagation();
+        void handleRequestClose();
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
-
-  useEffect(() => {
-    if (!open) return;
-    // 每次打开设置，默认落在连接配置页，并收起提示词预览，减少干扰。
-    setPage("provider");
-  }, [open]);
+  }, [open, handleRequestClose]);
 
   useEffect(() => {
     if (!open) {
@@ -139,10 +180,72 @@ export const SettingsModal = memo(function SettingsModal({
     }
   }, [page, versionSettingsEnabled]);
 
-  const providerTone: NoticeTone =
-    providerStatus == null ? "info" : providerStatus.ok ? "success" : "warning";
+  const effectiveProviderStatus = useMemo(() => {
+    if (!testedFingerprint) return null;
+    return testedFingerprint === providerTestFingerprint(draft) ? providerStatus : null;
+  }, [draft, providerStatus, testedFingerprint]);
 
-  const settingsReady = useMemo(() => isSettingsReady(settings), [settings]);
+  const providerTone: NoticeTone =
+    effectiveProviderStatus == null
+      ? "info"
+      : effectiveProviderStatus.ok
+        ? "success"
+        : "warning";
+
+  const settingsReady = useMemo(() => isSettingsReady(draft), [draft]);
+
+  const handleTestDraft = useCallback(() => {
+    setTestedFingerprint(providerTestFingerprint(draft));
+    onTestProvider(draft);
+  }, [draft, onTestProvider]);
+
+  const handleFetchModels = useCallback(async () => {
+    if (fetchModelsBusy) return;
+    setFetchModelsBusy(true);
+    setFetchModelsError(null);
+    try {
+      const models = await listProviderModels(draft);
+      setAvailableModels(models);
+      if (models.length === 0) {
+        setFetchModelsError("接口返回了空的模型列表，请检查 Base URL 或账号权限。");
+      }
+    } catch (error) {
+      setAvailableModels([]);
+      setFetchModelsError(readableError(error));
+    } finally {
+      setFetchModelsBusy(false);
+    }
+  }, [draft, fetchModelsBusy]);
+
+  const handleUpdateStringSetting = useCallback(
+    (key: "baseUrl" | "apiKey" | "model" | "updateProxy", value: string) => {
+      if (key === "baseUrl") {
+        setAvailableModels([]);
+        setFetchModelsError(null);
+      }
+      setDraft((current) =>
+        applyDraftStringSetting(current, key, value, demoRuntime)
+      );
+    },
+    [demoRuntime]
+  );
+
+  const handleUpdateNumberSetting = useCallback(
+    (
+      key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch",
+      value: string
+    ) => {
+      setDraft((current) => applyDraftNumberSetting(current, key, value));
+    },
+    []
+  );
+
+  const handleBlurNumberSetting = useCallback(
+    (key: "timeoutMs" | "temperature" | "maxConcurrency" | "unitsPerBatch") => {
+      setDraft((current) => applyDraftNumberBlur(current, key));
+    },
+    []
+  );
 
   if (!open) return null;
 
@@ -155,7 +258,7 @@ export const SettingsModal = memo(function SettingsModal({
       aria-label="设置"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          onClose();
+          void handleRequestClose();
         }
       }}
     >
@@ -170,7 +273,7 @@ export const SettingsModal = memo(function SettingsModal({
           <button
             type="button"
             className="icon-button"
-            onClick={onClose}
+            onClick={() => void handleRequestClose()}
             aria-label="关闭设置"
             title="关闭"
           >
@@ -227,17 +330,30 @@ export const SettingsModal = memo(function SettingsModal({
           <section className="settings-content" aria-label="设置内容">
             {page === "provider" ? (
               <ProviderSettingsPage
-                settings={settings}
+                settings={draft}
                 demoRuntime={demoRuntime}
-                providerStatus={providerStatus}
+                providerStatus={effectiveProviderStatus}
                 providerTone={providerTone}
                 testProviderBusy={busyAction === "test-provider"}
                 testProviderDisabled={
                   Boolean(busyAction) && busyAction !== "test-provider"
                 }
-                onTestProvider={onTestProvider}
-                onUpdateStringSetting={onUpdateStringSetting}
-                onUpdateNumberSetting={onUpdateNumberSetting}
+                availableModels={availableModels}
+                fetchModelsBusy={fetchModelsBusy}
+                fetchModelsError={fetchModelsError}
+                onTestProvider={handleTestDraft}
+                onFetchModels={() => void handleFetchModels()}
+                onApplyProviderPreset={(presetId) => {
+                  setAvailableModels([]);
+                  setFetchModelsError(null);
+                  setDraft((current) => applyProviderPreset(current, presetId));
+                }}
+                onUpdateThinkingEffort={(value: ThinkingEffort) =>
+                  setDraft((current) => applyDraftThinkingEffort(current, value))
+                }
+                onUpdateStringSetting={handleUpdateStringSetting}
+                onUpdateNumberSetting={handleUpdateNumberSetting}
+                onBlurNumberSetting={handleBlurNumberSetting}
               />
             ) : null}
 
@@ -266,23 +382,40 @@ export const SettingsModal = memo(function SettingsModal({
 
             {page === "strategy" ? (
               <RewriteStrategyPage
-                settings={settings}
+                settings={draft}
                 settingsReady={settingsReady}
                 segmentationPresetLocked={segmentationPresetLocked}
                 segmentationPresetLockedReason={segmentationPresetLockedReason}
-                onUpdateSegmentationPreset={onUpdateSegmentationPreset}
-                onUpdateRewriteHeadings={onUpdateRewriteHeadings}
-                onUpdateRewriteMode={onUpdateRewriteMode}
-                onUpdateNumberSetting={onUpdateNumberSetting}
+                onUpdateSegmentationPreset={(value) =>
+                  setDraft((current) =>
+                    applyDraftSegmentationPreset(current, value, segmentationPresetLocked)
+                  )
+                }
+                onUpdateRewriteHeadings={(value) =>
+                  setDraft((current) =>
+                    applyDraftRewriteHeadings(current, value, segmentationPresetLocked)
+                  )
+                }
+                onUpdateRewriteMode={(value) =>
+                  setDraft((current) => applyDraftRewriteMode(current, value))
+                }
+                onUpdateNumberSetting={handleUpdateNumberSetting}
+                onBlurNumberSetting={handleBlurNumberSetting}
               />
             ) : null}
 
             {page === "prompt" ? (
               <PromptSettingsPage
-                settings={settings}
-                onUpdatePromptPresetId={onUpdatePromptPresetId}
-                onUpsertCustomPrompt={onUpsertCustomPrompt}
-                onDeleteCustomPrompt={onDeleteCustomPrompt}
+                settings={draft}
+                onUpdatePromptPresetId={(value) =>
+                  setDraft((current) => applyDraftPromptPresetId(current, value))
+                }
+                onUpsertCustomPrompt={(value: PromptTemplate) =>
+                  setDraft((current) => upsertDraftCustomPrompt(current, value))
+                }
+                onDeleteCustomPrompt={(templateId) =>
+                  setDraft((current) => deleteDraftCustomPrompt(current, templateId))
+                }
                 onConfirm={onConfirm}
               />
             ) : null}
@@ -292,7 +425,11 @@ export const SettingsModal = memo(function SettingsModal({
         <footer className="modal-footer">
           <div className="modal-footer-left">
             <StatusBadge tone={settingsReady ? "success" : "warning"}>
-              {settingsReady ? "设置已就绪" : "需要配置 Base URL / Key / Model"}
+              {settingsReady
+                ? dirty
+                  ? "有未保存的修改"
+                  : "设置已保存"
+                : "需要配置 Base URL / Key / Model"}
             </StatusBadge>
           </div>
 
@@ -302,7 +439,7 @@ export const SettingsModal = memo(function SettingsModal({
               label="保存配置"
               busy={busyAction === "save-settings"}
               disabled={Boolean(busyAction) && busyAction !== "save-settings"}
-              onClick={onSaveSettings}
+              onClick={() => onSaveSettings(draft)}
               variant="primary"
             />
           </div>

@@ -21,7 +21,7 @@ pub(super) fn attr_value(bytes: &BytesStart<'_>, key: &[u8]) -> Option<String> {
         if local_name(attr.key.as_ref()) != key {
             continue;
         }
-        if let Ok(value) = attr.unescape_value() {
+        if let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
             return Some(value.into_owned());
         }
         if let Ok(value) = std::str::from_utf8(attr.value.as_ref()) {

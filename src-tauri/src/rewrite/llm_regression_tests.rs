@@ -17,8 +17,8 @@ use crate::rewrite_unit::{
 };
 
 use super::llm::{
-    build_client, rewrite_batch_with_client, rewrite_selection_text_with_client,
-    rewrite_unit_with_client,
+    build_client, list_provider_models, rewrite_batch_with_client,
+    rewrite_selection_text_with_client, rewrite_unit_with_client,
 };
 
 #[test]
@@ -139,15 +139,31 @@ fn rewrite_unit_builds_client_and_parses_structured_response() {
     assert_eq!(server.request_count(), 1);
 }
 
+fn selection_slot_ids(source: &str) -> Vec<String> {
+    let template = crate::adapters::plain_text::PlainTextAdapter::build_template(source);
+    crate::textual_template::slots::build_slots(&template)
+        .slots
+        .into_iter()
+        .filter(|slot| slot.editable)
+        .map(|slot| slot.id)
+        .collect()
+}
+
 #[test]
 fn plain_single_unit_does_not_retry_after_validation_failure() {
+    let slot_id = selection_slot_ids("这是一段正文。")
+        .into_iter()
+        .next()
+        .expect("selection slot");
+    let bad_reply = format!(
+        r#"{{"rewriteUnitId":"selection","updates":[{{"slotId":"{slot_id}","text":"I am Claude."}}]}}"#
+    );
+    let good_reply = format!(
+        r#"{{"rewriteUnitId":"selection","updates":[{{"slotId":"{slot_id}","text":"自然改写后的正文。"}}]}}"#
+    );
     let server = TestServer::start(vec![
-        json_http_response(
-            r#"{"rewriteUnitId":"selection","updates":[{"slotId":"slot-0","text":"I am Claude."}]}"#,
-        ),
-        json_http_response(
-            r#"{"rewriteUnitId":"selection","updates":[{"slotId":"slot-0","text":"自然改写后的正文。"}]}"#,
-        ),
+        json_http_response(&bad_reply),
+        json_http_response(&good_reply),
     ]);
     let settings = test_settings(&server.base_url);
     let client = build_client(&settings).unwrap();
@@ -166,9 +182,19 @@ fn plain_single_unit_does_not_retry_after_validation_failure() {
 
 #[test]
 fn plain_multiline_unit_does_not_fallback_per_line() {
-    let server = TestServer::start(vec![json_http_response(
-        r#"{"rewriteUnitId":"selection","updates":[{"slotId":"slot-0","text":"@@@1@@@第一行改写\n@@@2@@@不该出现的内容\n@@@3@@@第二行改写"}]}"#,
-    )]);
+    let slot_id = selection_slot_ids("第一行\n\n第二行")
+        .into_iter()
+        .next()
+        .expect("selection slot");
+    let reply = serde_json::json!({
+        "rewriteUnitId": "selection",
+        "updates": [{
+            "slotId": slot_id,
+            "text": "@@@1@@@第一行改写\n@@@2@@@不该出现的内容\n@@@3@@@第二行改写"
+        }]
+    })
+    .to_string();
+    let server = TestServer::start(vec![json_http_response(&reply)]);
     let settings = test_settings(&server.base_url);
     let client = build_client(&settings).unwrap();
 
@@ -211,6 +237,79 @@ fn transport_does_not_retry_with_stream_after_stream_required_error() {
 
     assert!(result.is_err());
     assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn transport_retries_on_429_and_succeeds() {
+    let body = r#"{"error":{"message":"rate limited"}}"#;
+    let retry_429 = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let server = TestServer::start(vec![
+        retry_429,
+        json_http_response(
+            r#"{"rewriteUnitId":"unit-retry","updates":[{"slotId":"slot-0","text":"这是改写后的正文内容。"}]}"#,
+        ),
+    ]);
+    let settings = test_settings(&server.base_url);
+    let client = build_client(&settings).unwrap();
+    let request = RewriteUnitRequest::new(
+        "unit-retry",
+        "plainText",
+        vec![RewriteUnitSlot::editable("slot-0", "这是一段需要重试的正文内容。")],
+    );
+
+    let result = run_async(rewrite_unit_with_client(&client, &settings, &request));
+
+    assert_eq!(
+        result.expect("should succeed after retry").updates[0].text,
+        "这是改写后的正文内容。"
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn transport_does_not_retry_401_auth_errors() {
+    let body = r#"{"error":{"message":"Invalid API key"}}"#;
+    let server = TestServer::start(vec![http_response(
+        "401 Unauthorized",
+        "application/json; charset=utf-8",
+        body,
+    )]);
+    let settings = test_settings(&server.base_url);
+    let client = build_client(&settings).unwrap();
+    let request = RewriteUnitRequest::new(
+        "unit-auth",
+        "plainText",
+        vec![RewriteUnitSlot::editable("slot-0", "这是一段正文内容。")],
+    );
+
+    let result = run_async(rewrite_unit_with_client(&client, &settings, &request));
+
+    let error = result.expect_err("401 should fail");
+    assert!(error.contains("Invalid API key"), "unexpected error: {error}");
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn list_provider_models_fetches_models_endpoint() {
+    let server = TestServer::start(vec![http_response(
+        "200 OK",
+        "application/json; charset=utf-8",
+        r#"{"object":"list","data":[{"id":"deepseek-v4-pro"},{"id":"deepseek-flash"}]}"#,
+    )]);
+    let settings = test_settings(&server.base_url);
+
+    let models = run_async(list_provider_models(&settings)).expect("fetch models");
+    assert_eq!(models, vec!["deepseek-flash", "deepseek-v4-pro"]);
+    assert_eq!(server.request_count(), 1);
+    let captured = server.requests.lock().unwrap();
+    assert!(
+        captured[0].starts_with("GET ") && captured[0].contains("/v1/models"),
+        "expected GET /v1/models request, got: {}",
+        captured[0].lines().next().unwrap_or("")
+    );
 }
 
 fn run_async<F>(future: F) -> F::Output

@@ -96,11 +96,11 @@ fn decode_utf16_payload(payload: &[u8], little_endian: bool) -> Result<String, S
     }
 
     let mut words = Vec::with_capacity(payload.len() / 2);
-    for chunk in payload.chunks_exact(2) {
+    for chunk in payload.as_chunks::<2>().0 {
         let word = if little_endian {
-            u16::from_le_bytes([chunk[0], chunk[1]])
+            u16::from_le_bytes(*chunk)
         } else {
-            u16::from_be_bytes([chunk[0], chunk[1]])
+            u16::from_be_bytes(*chunk)
         };
         words.push(word);
     }

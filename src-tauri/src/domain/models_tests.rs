@@ -32,12 +32,13 @@ fn accepts_current_segmentation_preset_values() {
 #[test]
 fn fills_missing_app_settings_fields_from_defaults() {
     let base = serde_json::json!({
-        "baseUrl": "https://cliproxy.eqing.tech/v1",
+        "baseUrl": "https://api.deepseek.com/v1",
         "apiKey": "",
-        "model": "gpt-5.5",
+        "model": "deepseek-flash",
         "updateProxy": "",
-        "timeoutMs": 45000,
-        "temperature": 0.8,
+        "timeoutMs": 180000,
+        "temperature": 1.0,
+        "thinkingEffort": "low",
         "segmentationPreset": "sentence",
         "rewriteHeadings": false,
         "rewriteMode": "auto",
@@ -56,6 +57,7 @@ fn fills_missing_app_settings_fields_from_defaults() {
         "unitsPerBatch",
         "promptPresetId",
         "customPrompts",
+        "thinkingEffort",
     ] {
         let mut payload = base.clone();
         payload
@@ -82,6 +84,7 @@ fn fills_missing_app_settings_fields_from_defaults() {
                 assert!(parsed.custom_prompts.is_empty());
                 assert!(defaults.custom_prompts.is_empty());
             }
+            "thinkingEffort" => assert_eq!(parsed.thinking_effort, defaults.thinking_effort),
             _ => unreachable!(),
         }
     }

@@ -16,6 +16,7 @@ import {
   countCharacters,
   findRewriteUnit,
   getLatestSuggestion,
+  getLatestSuggestionForUnit,
   readableError,
   rewriteUnitSourceText
 } from "../../lib/helpers";
@@ -402,9 +403,9 @@ export function useRewriteActions(options: {
           retryRewriteUnit(latestSession.id, latestRewriteUnit.id)
         ),
       resolveState: (updatedSession) => {
-        const suggestion = getLatestSuggestion(updatedSession);
+        const suggestion = getLatestSuggestionForUnit(updatedSession, latestRewriteUnit.id);
         return {
-          preferredRewriteUnitId: suggestion?.rewriteUnitId ?? latestRewriteUnit.id,
+          preferredRewriteUnitId: latestRewriteUnit.id,
           preferredSuggestionId: suggestion?.id ?? null
         };
       },
@@ -423,7 +424,7 @@ export function useRewriteActions(options: {
       return;
     }
 
-    const suggestion = getLatestSuggestion(result.session);
+    const suggestion = getLatestSuggestionForUnit(result.session, latestRewriteUnit.id);
     showNotice(
       "info",
       suggestion

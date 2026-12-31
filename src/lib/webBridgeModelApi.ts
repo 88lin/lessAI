@@ -1,4 +1,19 @@
+import {
+  RETRYABLE_HTTP_STATUSES,
+  buildChatRequestBody,
+  chatUrl,
+  computeRetryDelayMs,
+  extractApiErrorMessageFromBody,
+  extractChatContent,
+  modelsUrl,
+  normalizeThinkingEffort,
+  parseStreamResponseText,
+  previewTextSafe,
+  sleepWithSignal
+} from "./modelRequest";
 import type { AppSettings } from "./types";
+
+const MAX_HTTP_RETRIES = 2;
 
 export function ensureSettingsReady(settings: AppSettings) {
   if (!settings.baseUrl.trim()) {
@@ -25,83 +40,10 @@ export function validateSettings(settings: AppSettings): AppSettings {
   if (settings.temperature < 0 || settings.temperature > 2) {
     throw new Error("Temperature 必须在 0 到 2 之间。");
   }
-  return settings;
-}
-
-function chatUrl(baseUrl: string) {
-  const normalized = baseUrl.trim().replace(/\/+$/g, "");
-  if (normalized.endsWith("/chat/completions")) {
-    return normalized;
-  }
-  if (normalized.endsWith("/v1")) {
-    return `${normalized}/chat/completions`;
-  }
-  return `${normalized}/v1/chat/completions`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorMessageFromPayload(payload: unknown) {
-  if (!isRecord(payload) || !isRecord(payload.error)) {
-    return null;
-  }
-  const message = payload.error.message;
-  return typeof message === "string" && message.trim() ? message.trim() : null;
-}
-
-function previewText(value: string, maxChars = 200) {
-  return Array.from(value.trim()).slice(0, maxChars).join("");
-}
-
-function extractChatContent(payload: unknown) {
-  if (!isRecord(payload)) {
-    throw new Error("模型返回格式不受支持。");
-  }
-
-  const providerError = errorMessageFromPayload(payload);
-  if (providerError) {
-    throw new Error(providerError);
-  }
-
-  const choices = payload.choices;
-  if (!Array.isArray(choices) || choices.length === 0 || !isRecord(choices[0])) {
-    throw new Error("模型没有返回可用结果。");
-  }
-
-  const choice = choices[0];
-  const message = isRecord(choice.message) ? choice.message : null;
-  const content = message?.content ?? choice.text;
-  if (typeof content === "string") {
-    const trimmed = content.trim();
-    if (!trimmed) {
-      throw new Error("模型返回内容为空。");
-    }
-    return trimmed;
-  }
-  if (Array.isArray(content)) {
-    const merged = content
-      .map((item) => {
-        if (typeof item === "string") return item;
-        if (
-          typeof item === "object" &&
-          item &&
-          "text" in item &&
-          typeof (item as { text: unknown }).text === "string"
-        ) {
-          return (item as { text: string }).text;
-        }
-        return "";
-      })
-      .join("")
-      .trim();
-    if (!merged) {
-      throw new Error("模型返回内容为空。");
-    }
-    return merged;
-  }
-  throw new Error("模型返回格式不受支持。");
+  return {
+    ...settings,
+    thinkingEffort: normalizeThinkingEffort(settings.thinkingEffort)
+  };
 }
 
 function createModelRequestSignal(timeoutMs: number, externalSignal?: AbortSignal) {
@@ -149,6 +91,39 @@ function createModelRequestSignal(timeoutMs: number, externalSignal?: AbortSigna
   };
 }
 
+async function performChatAttempt(
+  settings: AppSettings,
+  body: Record<string, unknown>,
+  signal?: AbortSignal
+) {
+  const requestSignal = createModelRequestSignal(settings.timeoutMs, signal);
+  try {
+    const response = await Promise.race([
+      fetch(chatUrl(settings.baseUrl), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${settings.apiKey.trim()}`
+        },
+        body: JSON.stringify(body),
+        signal: requestSignal.signal
+      }),
+      requestSignal.timeoutPromise
+    ]);
+    const raw = await Promise.race([response.text(), requestSignal.timeoutPromise]);
+    const contentType = response.headers.get("content-type") ?? "";
+    return {
+      ok: response.ok,
+      status: response.status,
+      retryAfter: response.headers.get("retry-after"),
+      contentType,
+      raw
+    };
+  } finally {
+    requestSignal.cleanup();
+  }
+}
+
 export async function callChatModel(
   settings: AppSettings,
   systemPrompt: string,
@@ -156,28 +131,107 @@ export async function callChatModel(
   signal?: AbortSignal,
   temperatureOverride?: number
 ) {
-  const requestSignal = createModelRequestSignal(settings.timeoutMs, signal);
+  const body = buildChatRequestBody(
+    {
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      temperature:
+        typeof temperatureOverride === "number"
+          ? temperatureOverride
+          : settings.temperature,
+      thinkingEffort: settings.thinkingEffort
+    },
+    systemPrompt,
+    userPrompt
+  );
+
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt <= MAX_HTTP_RETRIES; attempt += 1) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+
+    let attemptResult: Awaited<ReturnType<typeof performChatAttempt>> | null = null;
+    try {
+      attemptResult = await performChatAttempt(settings, body, signal);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw signal.reason ?? error;
+      }
+      lastError = new Error(
+        error instanceof Error && error.message
+          ? error.message
+          : `网络请求失败：${String(error)}`
+      );
+    }
+
+    if (attemptResult) {
+      if (attemptResult.ok) {
+        if (/text\/event-stream|ndjson/i.test(attemptResult.contentType)) {
+          return parseStreamResponseText(attemptResult.raw);
+        }
+        let json: unknown = null;
+        try {
+          json = JSON.parse(attemptResult.raw);
+        } catch {
+          json = null;
+        }
+        if (json == null) {
+          const preview = previewTextSafe(attemptResult.raw);
+          throw new Error(
+            preview
+              ? `模型返回格式不受支持：${preview}`
+              : "模型返回格式不受支持。"
+          );
+        }
+        return extractChatContent(json);
+      }
+
+      const detail =
+        extractApiErrorMessageFromBody(attemptResult.raw) || previewTextSafe(attemptResult.raw);
+      lastError = new Error(
+        `模型调用失败：HTTP ${attemptResult.status}${detail ? ` ${detail}` : ""}`
+      );
+      if (!RETRYABLE_HTTP_STATUSES.has(attemptResult.status)) {
+        throw lastError;
+      }
+    }
+
+    if (attempt < MAX_HTTP_RETRIES) {
+      await sleepWithSignal(
+        computeRetryDelayMs(attempt, attemptResult?.retryAfter),
+        signal
+      );
+    }
+  }
+
+  throw lastError ?? new Error("模型调用失败。");
+}
+
+export async function listProviderModels(
+  settings: AppSettings,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (!settings.baseUrl.trim()) {
+    throw new Error("Base URL 不能为空。");
+  }
+  if (!settings.apiKey.trim()) {
+    throw new Error("API Key 不能为空。");
+  }
+
+  const timeoutMs = Math.min(Math.max(settings.timeoutMs, 10_000), 60_000);
+  const requestSignal = createModelRequestSignal(timeoutMs, signal);
   let response: Response;
   let raw: string;
   try {
     response = await Promise.race([
-      fetch(chatUrl(settings.baseUrl), {
-        method: "POST",
+      fetch(modelsUrl(settings.baseUrl), {
+        method: "GET",
         headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${settings.apiKey.trim()}`
+          Authorization: `Bearer ${settings.apiKey.trim()}`,
+          Accept: "application/json"
         },
-        body: JSON.stringify({
-          model: settings.model.trim(),
-          temperature:
-            typeof temperatureOverride === "number"
-              ? temperatureOverride
-              : settings.temperature,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt }
-          ]
-        }),
         signal: requestSignal.signal
       }),
       requestSignal.timeoutPromise
@@ -185,42 +239,51 @@ export async function callChatModel(
     raw = await Promise.race([response.text(), requestSignal.timeoutPromise]);
   } catch (error) {
     if (requestSignal.timedOut()) {
-      throw (
-        requestSignal.timeoutError() ??
-        new Error(`模型调用超时：超过 ${settings.timeoutMs}ms。`)
-      );
+      throw requestSignal.timeoutError() ?? new Error("拉取模型列表超时。");
     }
     throw error;
   } finally {
     requestSignal.cleanup();
   }
 
-  let json: unknown = null;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    json = null;
-  }
-
   if (!response.ok) {
-    const message =
-      typeof json === "object" &&
-      json &&
-      "error" in json &&
-      typeof (json as { error?: { message?: unknown } }).error?.message === "string"
-        ? (json as { error: { message: string } }).error.message
-        : previewText(raw);
-    throw new Error(`模型调用失败：HTTP ${response.status} ${message}`);
+    const detail =
+      extractApiErrorMessageFromBody(raw) || previewTextSafe(raw);
+    throw new Error(`拉取模型失败：HTTP ${response.status}${detail ? ` ${detail}` : ""}`);
   }
 
-  if (json == null) {
-    const preview = previewText(raw);
-    throw new Error(
-      preview
-        ? `模型返回格式不受支持：${preview}`
-        : "模型返回格式不受支持。"
-    );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("拉取模型失败：接口未返回合法 JSON。");
   }
 
-  return extractChatContent(json);
+  const container =
+    parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  const list = Array.isArray(container?.data)
+    ? container.data
+    : Array.isArray(container?.models)
+      ? container.models
+      : null;
+  if (!list) {
+    throw new Error("拉取模型失败：响应中未找到 data 模型数组。");
+  }
+
+  const ids = new Set<string>();
+  for (const item of list) {
+    if (typeof item === "string" && item.trim()) {
+      ids.add(item.trim());
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const record = item as Record<string, unknown>;
+      const id = typeof record.id === "string" ? record.id : record.name;
+      if (typeof id === "string" && id.trim()) {
+        ids.add(id.trim());
+      }
+    }
+  }
+
+  return Array.from(ids).sort((left, right) => left.localeCompare(right));
 }

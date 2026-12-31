@@ -11,6 +11,7 @@ use crate::rewrite_unit::{
 use crate::settings_validation::validate_numeric_settings;
 
 mod plain_support;
+mod request_body;
 mod selection;
 pub(in crate::rewrite) mod transport;
 mod validate;
@@ -25,8 +26,9 @@ pub struct SlotTextInput {
 }
 
 pub fn build_client(settings: &AppSettings) -> Result<reqwest::Client, String> {
-    let mut builder =
-        reqwest::Client::builder().timeout(Duration::from_millis(settings.timeout_ms));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_millis(settings.timeout_ms))
+        .connect_timeout(Duration::from_secs(15));
 
     if let Some(proxy_url) = normalize_proxy_url(&settings.update_proxy) {
         let proxy = reqwest::Proxy::all(&proxy_url)
@@ -80,7 +82,8 @@ pub async fn rewrite_unit_with_client(
     settings: &AppSettings,
     request: &RewriteUnitRequest,
 ) -> Result<RewriteUnitResponse, String> {
-    let system_prompt = request.system_prompt();
+    let style_prompt = crate::rewrite::prompt_template::resolve_prompt_template(settings);
+    let system_prompt = request.system_prompt(&style_prompt);
     let user_prompt = request.user_prompt();
     let raw = transport::call_chat_model(
         client,
@@ -98,7 +101,8 @@ pub async fn rewrite_batch_with_client(
     settings: &AppSettings,
     request: &RewriteBatchRequest,
 ) -> Result<RewriteBatchResponse, String> {
-    let system_prompt = request.system_prompt();
+    let style_prompt = crate::rewrite::prompt_template::resolve_prompt_template(settings);
+    let system_prompt = request.system_prompt(&style_prompt);
     let user_prompt = request.user_prompt();
     let raw = transport::call_chat_model(
         client,
@@ -172,6 +176,75 @@ pub async fn rewrite_slot_texts(
     rewrite_slot_texts_with_client(&client, settings, slot_inputs, format).await
 }
 
+fn parse_model_list_ids(body: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|error| format!("拉取模型列表失败：响应不是合法 JSON（{error}）"))?;
+    let list = value["data"]
+        .as_array()
+        .or_else(|| value["models"].as_array())
+        .ok_or_else(|| "拉取模型列表失败：响应中未找到 data 模型数组。".to_string())?;
+
+    let mut ids = std::collections::BTreeSet::new();
+    for item in list {
+        if let Some(id) = item.as_str() {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(id) = item["id"].as_str().or_else(|| item["name"].as_str()) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    Ok(ids.into_iter().collect())
+}
+
+pub async fn list_provider_models(settings: &AppSettings) -> Result<Vec<String>, String> {
+    validate_numeric_settings(settings)?;
+    if settings.base_url.trim().is_empty() {
+        return Err("Base URL 不能为空。".to_string());
+    }
+    if settings.api_key.trim().is_empty() {
+        return Err("API Key 不能为空。".to_string());
+    }
+
+    let client = build_client(settings)?;
+    let response = client
+        .get(request_body::models_url(&settings.base_url))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", settings.api_key.trim()))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|error| transport::format_reqwest_error(&error))?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| transport::format_reqwest_error(&error))?;
+
+    if !status.is_success() {
+        let detail = transport::extract_api_error_message(&body).unwrap_or_default();
+        return Err(format!(
+            "拉取模型列表失败：HTTP {}{}",
+            status.as_u16(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" {detail}")
+            }
+        ));
+    }
+
+    parse_model_list_ids(&body)
+}
+
 fn validate_settings(settings: &AppSettings) -> Result<(), String> {
     validate_numeric_settings(settings)?;
     if settings.base_url.trim().is_empty() {
@@ -189,7 +262,18 @@ fn validate_settings(settings: &AppSettings) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_client, validate_settings};
+    use super::{build_client, parse_model_list_ids, validate_settings};
+
+    #[test]
+    fn parse_model_list_ids_sorts_dedupes_and_supports_variants() {
+        let parsed = parse_model_list_ids(
+            r#"{"data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"},"str-model",{"name":"n-model"}]}"#,
+        )
+        .expect("parse model ids");
+        assert_eq!(parsed, vec!["a-model", "n-model", "str-model", "z-model"]);
+        assert!(parse_model_list_ids("not json").is_err());
+        assert!(parse_model_list_ids("{}").is_err());
+    }
     use crate::models::AppSettings;
 
     #[test]
@@ -224,9 +308,9 @@ mod tests {
 
     fn valid_settings() -> AppSettings {
         AppSettings {
-            base_url: "https://cliproxy.eqing.tech/v1".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
             api_key: "test-key".to_string(),
-            model: "gpt-5.5".to_string(),
+            model: "deepseek-flash".to_string(),
             ..AppSettings::default()
         }
     }

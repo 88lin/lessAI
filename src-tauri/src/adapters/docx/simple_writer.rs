@@ -642,7 +642,10 @@ pub(super) fn replace_document_xml(docx_bytes: &[u8], updated_xml: &str) -> Resu
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("读取 docx 条目失败：{error}"))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|error| format!("读取 docx 条目名称失败：{error}"))?
+            .to_string();
 
         if entry.is_dir() {
             writer

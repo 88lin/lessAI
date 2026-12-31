@@ -47,12 +47,13 @@ export const TAURI_EVENTS = {
 } as const;
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  baseUrl: "https://cliproxy.eqing.tech/v1",
+  baseUrl: "https://api.deepseek.com/v1",
   apiKey: "",
-  model: "gpt-5.5",
+  model: "deepseek-flash",
   updateProxy: "",
-  timeoutMs: 45_000,
-  temperature: 0.8,
+  timeoutMs: 180_000,
+  temperature: 1.0,
+  thinkingEffort: "low",
   segmentationPreset: "sentence",
   rewriteHeadings: false,
   rewriteMode: "auto",

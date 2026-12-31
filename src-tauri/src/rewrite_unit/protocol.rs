@@ -72,12 +72,15 @@ impl RewriteUnitRequest {
         }
     }
 
-    pub fn system_prompt(&self) -> String {
+    pub fn system_prompt(&self, style_prompt: &str) -> String {
         format!(
-            "你是文档改写助手。请只返回 JSON，格式必须为 {UNIT_RESPONSE_FORMAT}。\
+            "{}你是文档改写助手。请只返回 JSON，格式必须为 {UNIT_RESPONSE_FORMAT}。\
              只能改写 editable=true 的 slot；locked slot 只能用于理解上下文，不能出现在 updates 中。\
-             slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它。\
-             必须原样返回 rewriteUnitId，不要输出解释或 Markdown 代码块。"
+             每个含文字的 editable=true 的 slot_id 都必须在 updates 中出现且只出现一次。\
+             slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它，也不要并入 text。\
+             text 字段只放改写后的正文，不要带“修改后：”“改写后：”等标签或任何说明。\
+             必须原样返回 rewriteUnitId，不要输出解释或 Markdown 代码块。",
+            style_instruction_block(style_prompt)
         )
     }
 
@@ -105,13 +108,16 @@ impl RewriteBatchRequest {
         }
     }
 
-    pub fn system_prompt(&self) -> String {
+    pub fn system_prompt(&self, style_prompt: &str) -> String {
         format!(
-            "你是文档批量改写助手。请只返回 JSON，格式必须为 {BATCH_RESPONSE_FORMAT}。\
-             必须原样返回 batchId。results 的顺序必须与输入 units 顺序完全一致。\
+            "{}你是文档批量改写助手。请只返回 JSON，格式必须为 {BATCH_RESPONSE_FORMAT}。\
+             必须原样返回 batchId。results 的数量必须与输入 units 数量一致，顺序与输入 units 顺序完全一致，并原样返回每个 rewriteUnitId。\
              每个结果只能改写本 unit 中 editable=true 的 slot；locked slot 只能用于理解上下文，不能出现在 updates 中。\
-             slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它。\
-             不要输出解释、注释或 Markdown 代码块。"
+             每个含文字的 editable=true 的 slot_id 都必须出现在该 unit 的 updates 中且只出现一次。\
+             slot 中的 separatorAfter 表示原文换行/段落边界，只能用于理解结构，不能试图改动它，也不要并入 text。\
+             text 字段只放改写后的正文，不要带“修改后：”“改写后：”等标签或任何说明。\
+             不要输出解释、注释或 Markdown 代码块。",
+            style_instruction_block(style_prompt)
         )
     }
 
@@ -166,6 +172,7 @@ pub fn parse_rewrite_unit_response(
     let parsed = parse_raw_response(raw)?;
     validate_rewrite_unit_id(request, &parsed)?;
     validate_slot_updates(request, &parsed.updates)?;
+    validate_required_editable_slots(request, &parsed.updates)?;
 
     Ok(RewriteUnitResponse {
         rewrite_unit_id: parsed.rewrite_unit_id,
@@ -202,12 +209,122 @@ pub fn parse_rewrite_batch_response(
     })
 }
 
+fn style_instruction_block(style_prompt: &str) -> String {
+    let trimmed = style_prompt.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!(
+        "【改写风格与规则（用户选择的提示词模板）】\n{trimmed}\n\n\
+         【最高优先级执行要求（覆盖上面模板中的输出格式、标签或附加说明要求）】\n\
+         只应用上面模板的改写思路与语言风格；上面模板中凡涉及“标记为修改后/改写后”“输出所做更改”“输出分析过程”“先给说明再给结果”等格式要求一律忽略，只把最终改写后的正文文本写入对应槽位的 text 字段。\n\n"
+    )
+}
+
+fn parses_as_json_object(candidate: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(candidate)
+        .map(|value| value.is_object())
+        .unwrap_or(false)
+}
+
+pub(crate) fn extract_json_object_str(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if parses_as_json_object(trimmed) {
+        return Some(trimmed);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut attempts = 0usize;
+
+    for start in 0..len {
+        if bytes[start] != b'{' {
+            continue;
+        }
+        attempts += 1;
+        if attempts > 64 {
+            break;
+        }
+
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut index = start;
+
+        while index < len {
+            let byte = bytes[index];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else if byte == b'"' {
+                in_string = true;
+            } else if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let candidate = &trimmed[start..=index];
+                    if parses_as_json_object(candidate) {
+                        return Some(candidate);
+                    }
+                    break;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    None
+}
+
 fn parse_raw_response(raw: &str) -> Result<RawRewriteUnitResponse, String> {
-    serde_json::from_str(raw).map_err(|error| format!("改写单元返回不是合法 JSON：{error}"))
+    let json_text = extract_json_object_str(raw)
+        .ok_or_else(|| "改写单元返回不是合法 JSON：未找到合法的 JSON 对象。".to_string())?;
+    serde_json::from_str(json_text).map_err(|error| format!("改写单元返回不是合法 JSON：{error}"))
 }
 
 fn parse_raw_batch_response(raw: &str) -> Result<RawRewriteBatchResponse, String> {
-    serde_json::from_str(raw).map_err(|error| format!("改写批次返回不是合法 JSON：{error}"))
+    let json_text = extract_json_object_str(raw)
+        .ok_or_else(|| "改写批次返回不是合法 JSON：未找到合法的 JSON 对象。".to_string())?;
+    serde_json::from_str(json_text).map_err(|error| format!("改写批次返回不是合法 JSON：{error}"))
+}
+
+fn slot_has_word_characters(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_alphanumeric())
+}
+
+fn validate_required_editable_slots(
+    request: &RewriteUnitRequest,
+    updates: &[RawSlotUpdate],
+) -> Result<(), String> {
+    let missing = request
+        .slots
+        .iter()
+        .filter(|slot| {
+            slot.editable
+                && slot_has_word_characters(&slot.text)
+                && !updates
+                    .iter()
+                    .any(|update| update.slot_id == slot.slot_id)
+        })
+        .map(|slot| slot.slot_id.as_str())
+        .collect::<Vec<_>>();
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "模型未返回全部待改写槽位（缺失 slot_id：{}）。",
+        missing.join(", ")
+    ))
 }
 
 fn validate_rewrite_unit_id(
@@ -269,6 +386,7 @@ fn validate_batch_results(
     for (unit, result) in request.units.iter().zip(results.iter()) {
         validate_rewrite_unit_id(unit, result)?;
         validate_slot_updates(unit, &result.updates)?;
+        validate_required_editable_slots(unit, &result.updates)?;
     }
 
     Ok(())
@@ -293,8 +411,69 @@ fn validate_single_slot_update(
 
 #[cfg(test)]
 mod tests {
-    use super::RewriteUnitSlot;
-    use crate::rewrite_unit::WritebackSlotRole;
+    use super::{parse_rewrite_unit_response, RewriteUnitRequest, RewriteUnitSlot};
+    use crate::rewrite_unit::{RewriteBatchRequest, WritebackSlotRole};
+
+    #[test]
+    fn system_prompt_injects_style_prompt_with_priority_override() {
+        let request = RewriteUnitRequest::new(
+            "unit-1",
+            "plainText",
+            vec![RewriteUnitSlot::editable("s1", "正文")],
+        );
+        let prompt = request.system_prompt("去 AI 味，少用三段式");
+        assert!(prompt.contains("去 AI 味，少用三段式"));
+        assert!(prompt.contains("最高优先级"));
+        assert!(prompt.contains("text 字段"));
+
+        let plain = request.system_prompt("");
+        assert!(!plain.contains("用户选择的提示词模板"));
+
+        let batch = RewriteBatchRequest::new(
+            "batch-1",
+            "plainText",
+            vec![RewriteUnitRequest::new(
+                "unit-1",
+                "plainText",
+                vec![RewriteUnitSlot::editable("s1", "正文")],
+            )],
+        );
+        assert!(batch.system_prompt("简洁自然").contains("简洁自然"));
+    }
+
+    #[test]
+    fn parses_fenced_and_prose_wrapped_json_responses() {
+        let request = RewriteUnitRequest::new(
+            "unit-1",
+            "plainText",
+            vec![RewriteUnitSlot::editable("s1", "第一句。")],
+        );
+        let fenced = "```json\n{\"rewriteUnitId\":\"unit-1\",\"updates\":[{\"slotId\":\"s1\",\"text\":\"改写后。\"}]}\n```";
+        let parsed = parse_rewrite_unit_response(&request, fenced).expect("parse fenced json");
+        assert_eq!(parsed.updates[0].text, "改写后。");
+
+        let wrapped = "以下是结果：\n{\"rewriteUnitId\":\"unit-1\",\"updates\":[{\"slotId\":\"s1\",\"text\":\"含 } 引号 \\\" 文本\"}]}\n以上。";
+        let parsed2 = parse_rewrite_unit_response(&request, wrapped).expect("parse wrapped json");
+        assert!(parsed2.updates[0].text.contains('}'));
+    }
+
+    #[test]
+    fn rejects_missing_text_slots_but_allows_punctuation_only_omission() {
+        let request = RewriteUnitRequest::new(
+            "unit-1",
+            "plainText",
+            vec![
+                RewriteUnitSlot::editable("s1", "正文内容"),
+                RewriteUnitSlot::editable("s2", "，"),
+                RewriteUnitSlot::editable("s3", "第二句正文"),
+            ],
+        );
+        let partial = "{\"rewriteUnitId\":\"unit-1\",\"updates\":[{\"slotId\":\"s1\",\"text\":\"改写\"}]}";
+        assert!(parse_rewrite_unit_response(&request, partial).is_err());
+
+        let complete = "{\"rewriteUnitId\":\"unit-1\",\"updates\":[{\"slotId\":\"s1\",\"text\":\"改写\"},{\"slotId\":\"s3\",\"text\":\"第二句改写\"}]}";
+        assert!(parse_rewrite_unit_response(&request, complete).is_ok());
+    }
 
     #[test]
     fn rewrite_unit_request_display_text_preserves_slot_separators() {

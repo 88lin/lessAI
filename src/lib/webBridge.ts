@@ -306,6 +306,10 @@ export async function webInvoke<T>(command: string, payload?: CommandPayload) {
       return (await settingsCommands.saveSettingsCommand(payload?.settings as AppSettings)) as T;
     case "test_provider":
       return (await settingsCommands.testProviderCommand(payload?.settings as AppSettings)) as T;
+    case "list_provider_models":
+      return (await settingsCommands.listProviderModelsCommand(
+        payload?.settings as AppSettings
+      )) as T;
     case "list_release_versions":
       return (await settingsCommands.listReleaseVersionsCommand()) as T;
     case "switch_release_version":

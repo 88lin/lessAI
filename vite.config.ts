@@ -11,7 +11,13 @@ export default defineConfig(({ mode }) => {
     server: {
       host: "0.0.0.0",
       port: 1420,
-      strictPort: true
+      strictPort: true,
+      watch: {
+        ignored: ["**/src-tauri/**"]
+      }
+    },
+    optimizeDeps: {
+      entries: ["index.html"]
     },
     envPrefix: ["VITE_", "TAURI_"],
     clearScreen: false,

@@ -526,7 +526,12 @@ export default function App() {
       setLiveProgress((current) =>
         current?.sessionId === payload.sessionId ? null : current
       );
-      showNotice("error", `改写失败：${payload.error}`);
+      showNotice(
+        "error",
+        payload.error.startsWith("部分片段") || payload.error.startsWith("自动批处理")
+          ? payload.error
+          : `改写失败：${payload.error}`
+      );
       const session = currentSessionRef.current;
       if (session && payload.sessionId === session.id) {
         logScrollRestore("tauri-failed", {
@@ -595,14 +600,6 @@ export default function App() {
   }, [currentSession]);
 
   const {
-    handleUpdateStringSetting,
-    handleUpdateNumberSetting,
-    handleUpdateSegmentationPreset,
-    handleUpdateRewriteHeadings,
-    handleUpdateRewriteMode,
-    handleUpdatePromptPresetId,
-    handleUpsertCustomPrompt,
-    handleDeleteCustomPrompt,
     handleSaveSettings,
     handleTestProvider
   } = useSettingsHandlers({
@@ -865,14 +862,6 @@ export default function App() {
             segmentationPresetLocked={segmentationPresetLock.locked}
             segmentationPresetLockedReason={segmentationPresetLock.reason}
             onClose={closeSettings}
-            onUpdateStringSetting={handleUpdateStringSetting}
-            onUpdateNumberSetting={handleUpdateNumberSetting}
-            onUpdateSegmentationPreset={handleUpdateSegmentationPreset}
-            onUpdateRewriteHeadings={handleUpdateRewriteHeadings}
-            onUpdateRewriteMode={handleUpdateRewriteMode}
-            onUpdatePromptPresetId={handleUpdatePromptPresetId}
-            onUpsertCustomPrompt={handleUpsertCustomPrompt}
-            onDeleteCustomPrompt={handleDeleteCustomPrompt}
             currentVersion={currentVersion}
             releaseVersions={releaseVersions}
             selectedReleaseTag={selectedReleaseTag}

@@ -1,10 +1,12 @@
 export type SegmentationPreset = "clause" | "sentence" | "paragraph";
 export type RewriteMode = "manual" | "auto";
+export type ThinkingEffort = "off" | "low" | "medium" | "high";
 export type PromptPresetId =
   | "aigc_v1"
   | "humanizer_zh"
   | "academic_aigc_reduction"
   | "thesis_ai_reduction"
+  | "cnki_old_school"
   | (string & {});
 export type RewriteUnitStatus = "idle" | "running" | "done" | "failed";
 export type DiffType = "unchanged" | "insert" | "delete";
@@ -36,6 +38,8 @@ export interface AppSettings {
   updateProxy: string;
   timeoutMs: number;
   temperature: number;
+  /** 思考强度偏好；不支持关闭思考的模型会自动降级为最低思考档 */
+  thinkingEffort: ThinkingEffort;
   segmentationPreset: SegmentationPreset;
   /** 是否允许改写标题/章节标题等结构性文本 */
   rewriteHeadings: boolean;

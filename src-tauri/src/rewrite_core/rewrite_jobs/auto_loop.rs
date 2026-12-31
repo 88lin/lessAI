@@ -4,7 +4,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::{
     rewrite,
-    rewrite_job_state::{clear_running_units, mark_units_running},
+    rewrite_job_state::{clear_running_units, mark_auto_units_failed_continue, mark_units_running},
     session_access::{access_current_session, mutate_current_session, CurrentSessionRequest},
     session_edit::SessionMutation,
     state::{AppState, JobControl},
@@ -120,6 +120,8 @@ pub(super) async fn run_auto_loop(
         return runtime.finish_successfully();
     }
 
+    let mut consecutive_failures: usize = 0;
+
     loop {
         if runtime.is_cancelled() {
             return runtime.cancel();
@@ -178,6 +180,7 @@ pub(super) async fn run_auto_loop(
         {
             Ok(Some(joined)) => match joined {
                 Ok((rewrite_unit_ids, Ok(responses))) => {
+                    consecutive_failures = 0;
                     if runtime.is_cancelled() {
                         return runtime.cancel();
                     }
@@ -200,7 +203,29 @@ pub(super) async fn run_auto_loop(
                     )?;
                 }
                 Ok((rewrite_unit_ids, Err(error))) => {
-                    return finish_failed_batch_steps(&mut runtime, &rewrite_unit_ids, error);
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let fatal = crate::rewrite::is_fatal_model_error(&error)
+                        || consecutive_failures >= crate::rewrite::MAX_CONSECUTIVE_BATCH_FAILURES;
+                    if fatal {
+                        return finish_failed_batch_steps(
+                            &mut runtime,
+                            &rewrite_unit_ids,
+                            format!("自动批处理已停止（其余未完成片段保留原状态）：{error}"),
+                        );
+                    }
+
+                    log::warn!(
+                        "自动批处理单批失败，继续处理后续队列：session_id={session_id} unit_ids={rewrite_unit_ids:?} error={error}"
+                    );
+                    runtime.session_result(mark_auto_units_failed_continue(
+                        &app,
+                        app_state,
+                        &session_id,
+                        &rewrite_unit_ids,
+                        &error,
+                    ))?;
+                    let emit_result = runtime.emit_progress();
+                    runtime.session_result(emit_result)?;
                 }
                 Err(join_error) => {
                     return runtime.session_result(Err(format!("后台任务异常退出：{join_error}")));

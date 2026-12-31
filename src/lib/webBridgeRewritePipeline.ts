@@ -1,5 +1,6 @@
 import { type CompletedRewriteUnitPayload } from "./webBridgeAutoJobRuntime";
 import { callChatModel, ensureSettingsReady } from "./webBridgeModelApi";
+import { resolvePromptTemplateContent } from "./promptPresets";
 import {
   REWRITE_UNIT_NOT_FOUND_ERROR,
   buildRewriteBatchRequest,
@@ -79,7 +80,7 @@ export function createRewritePipeline(deps: RewritePipelineDeps) {
     const batchRequest = buildRewriteBatchRequest(unitRequests);
     const raw = await callChatModel(
       settings,
-      rewriteBatchSystemPrompt(),
+      rewriteBatchSystemPrompt(resolvePromptTemplateContent(settings)),
       rewriteBatchUserPrompt(batchRequest),
       params.signal
     );
