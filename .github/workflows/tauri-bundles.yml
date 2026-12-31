@@ -225,6 +225,7 @@ jobs:
 
   bundle:
     name: Bundle (${{ matrix.os }})
+    timeout-minutes: 45
     needs: preflight
     if: ${{ needs.preflight.outputs.release_enabled == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ matrix.os }}
@@ -236,7 +237,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
 
     steps:
       - uses: actions/checkout@v6
@@ -536,7 +537,7 @@ jobs:
           }
 
       - name: macOS runtime smoke test
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-15'
         shell: bash
         run: |
           set -euo pipefail
@@ -748,9 +749,9 @@ jobs:
             linux_appimage="$(ls release-assets/bundles-ubuntu-latest__*.AppImage 2>/dev/null | head -n 1 || true)"
           fi
 
-          mac_app_tar="$(ls release-assets/bundles-macos-latest__*${version}*.app.tar.gz 2>/dev/null | head -n 1 || true)"
+          mac_app_tar="$(ls release-assets/bundles-macos-15__*${version}*.app.tar.gz 2>/dev/null | head -n 1 || true)"
           if [ -z "$mac_app_tar" ]; then
-            mac_app_tar="$(ls release-assets/bundles-macos-latest__*.app.tar.gz 2>/dev/null | head -n 1 || true)"
+            mac_app_tar="$(ls release-assets/bundles-macos-15__*.app.tar.gz 2>/dev/null | head -n 1 || true)"
           fi
 
           if [ -z "$win_exe" ] || [ -z "$linux_appimage" ] || [ -z "$mac_app_tar" ]; then
@@ -758,7 +759,7 @@ jobs:
             echo "[HINT] Expected files:" >&2
             echo "  - release-assets/bundles-windows-latest__*.exe" >&2
             echo "  - release-assets/bundles-ubuntu-latest__*.AppImage" >&2
-            echo "  - release-assets/bundles-macos-latest__*.app.tar.gz" >&2
+            echo "  - release-assets/bundles-macos-15__*.app.tar.gz" >&2
             exit 1
           fi
 
@@ -818,7 +819,7 @@ jobs:
           check_asset_version "$mac_asset" "macos"
 
           mac_arch=""
-          mac_meta="$(find artifacts/bundles-macos-latest -name ci-meta.json -print -quit 2>/dev/null || true)"
+          mac_meta="$(find artifacts/bundles-macos-15 -name ci-meta.json -print -quit 2>/dev/null || true)"
           if [[ -n "${mac_meta}" ]]; then
             mac_arch="$(python3 -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); data=json.loads(p.read_text(\"utf-8\")); print((data.get(\"arch\") or \"\").strip())' "${mac_meta}" 2>/dev/null || true)"
           fi
